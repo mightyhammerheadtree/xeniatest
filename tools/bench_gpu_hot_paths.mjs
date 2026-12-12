@@ -225,3 +225,64 @@ globalThis.GPUBufferUsage = { VERTEX: 0x20, INDEX: 0x10, COPY_DST: 0x08, UNIFORM
   const ms = performance.now() - t0;
   console.log(`translated VS+PS draws: ${REPS} in ${ms.toFixed(1)} ms (${(ms / REPS * 1000).toFixed(1)} µs/draw); pipelines=${ops.pipeline}, modules=${ops.module}, buffers created=${ops.buf}, writeBuffer=${ops.write}, bindGroups=${ops.bindGroup} (expect 1, 2, ≤3, 2, 1)`);
 }
+
+// ---- bench 5: the guest clear path (copy-mode clear decode + the backend's pass restart) ----
+import '/home/user/wifi-tool/public/js/gpu/clear_state.js';
+{
+  const guest = makeGuest();
+  const VB_BASE = 0x00100000;
+  const view = new DataView(guest.arena.buffer);
+  // The three vertices of the copy/clear rectangle (xenia reads them from vf0).
+  view.setFloat32(VB_BASE + 0, 0, false); view.setFloat32(VB_BASE + 4, 0, false);
+  view.setFloat32(VB_BASE + 8, 64, false); view.setFloat32(VB_BASE + 12, 0, false);
+  view.setFloat32(VB_BASE + 16, 0, false); view.setFloat32(VB_BASE + 20, 64, false);
+  const ops = { clears: 0, passes: 0 };
+  const fakeDevice = {
+    queue: { writeBuffer() {}, submit() {} },
+    createBuffer(desc) { return { desc }; },
+    createTexture() { return { destroy() {}, createView() { return {}; } }; },
+    createShaderModule(desc) { return { desc }; },
+    createRenderPipeline(desc) { return { desc, getBindGroupLayout() { return {}; } }; },
+    createBindGroup(desc) { return { desc }; },
+    createCommandEncoder() {
+      const pass = { setPipeline() {}, setVertexBuffer() {}, setBindGroup() {}, setIndexBuffer() {}, setBlendConstant() {}, setStencilReference() {}, setScissorRect() {}, draw() {}, drawIndexed() {}, end() {} };
+      return { beginRenderPass() { ops.passes++; return pass; }, finish() { return {}; } };
+    },
+    destroy() {},
+  };
+  const backend = new XenosWebGpuBackend({ readGuestMemory: guest.readGuestMemory, writeGuestMemory: guest.writeGuestMemory });
+  backend.device = fakeDevice;
+  backend.format = 'bgra8unorm';
+  const canvas = { width: 64, height: 64, getContext: () => ({ getCurrentTexture: () => ({ createView: () => ({}) }) }) };
+  backend.canvas = canvas;
+  backend.context = canvas.getContext('webgpu');
+  backend._recreateDepth();
+
+  const cp = new XenosCommandProcessor({ backend, readGuestMemory: guest.readGuestMemory });
+  const beWords = (words) => {
+    const buf = new Uint8Array(words.length * 4);
+    const dv = new DataView(buf.buffer);
+    words.forEach((w, i) => dv.setUint32(i * 4, w >>> 0, false));
+    return buf;
+  };
+  const fetch0 = (VB_BASE & 0x1ffffffc) | 3;
+  cp.executeCommandBuffer(beWords([
+    PM4.makePacketType0(0x2208, 1), 0x00000006,                      // RB_MODECONTROL = kCopy
+    PM4.makePacketType0(0x2000, 1), 64,                              // RB_SURFACE_INFO.surface_pitch
+    PM4.makePacketType0(0x2318, 1), 0x00000100,                      // RB_COPY_CONTROL: color clear
+    PM4.makePacketType0(0x231a, 1), 0x00000000,                      // empty copy destination
+    PM4.makePacketType0(0x231e, 1), 0x80402010,                      // RB_COLOR_CLEAR
+    PM4.makePacketType0(0x2081, 1), 0x80000000,                      // PA_SC_WINDOW_SCISSOR_TL
+    PM4.makePacketType0(0x2082, 1), (64 << 16) | 64,                 // PA_SC_WINDOW_SCISSOR_BR
+    PM4.makePacketType0(0x200e, 1), 0x00000000,                      // PA_SC_SCREEN_SCISSOR_TL
+    PM4.makePacketType0(0x200f, 1), (64 << 16) | 64,                 // PA_SC_SCREEN_SCISSOR_BR
+    PM4.makePacketType0(0x4800, 2), fetch0 >>> 0, 6 << 2,            // fetch constant 0 → the rectangle
+  ]));
+  const initiator = ((3 & 0xffff) << 16) | (PM4.SOURCE_SELECT.kAutoIndex << 6) | PM4.PRIMITIVE_TYPE.kTriangleList;
+  const drawPacket = beWords([PM4.makePacketType3(PM4.PM4_OPCODE.PM4_DRAW_INDX_2, 1), initiator]);
+  const REPS = 2000;
+  const t0 = performance.now();
+  for (let i = 0; i < REPS; i++) cp.executeCommandBuffer(drawPacket);
+  const ms = performance.now() - t0;
+  console.log(`guest clears: ${REPS} in ${ms.toFixed(1)} ms (${(ms / REPS * 1000).toFixed(2)} µs/clear); clears=${cp.stats.clears}, render passes begun=${ops.passes} (the frame pass carries the first clear; every later clear restarts the pass)`);
+}

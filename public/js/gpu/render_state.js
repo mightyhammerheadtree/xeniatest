@@ -777,15 +777,27 @@
   const u14 = (v) => v & 0x3fff;
   const s15 = (v) => { v &= 0x7fff; return v & 0x4000 ? v - 0x8000 : v; };
 
-  function buildScissorState(raw, surface) {
+  /**
+   * Decode the PA_SC_* scissor registers (xenia's GetScissor).
+   *
+   * @param {object} raw — the scissor register snapshot
+   * @param {{width:number, height:number}|null} surface — the attachment extent
+   * @param {object} [opts]
+   * @param {boolean} [opts.clampToSurface=true] — xenia clamps the scissor to
+   *   the surface pitch for draws (GetScissor's clamp_to_surface_pitch), but
+   *   NOT for the copy/clear rectangle (GetResolveInfo calls GetScissor with
+   *   clamp_to_surface_pitch = false). Pass false (and no surface) for that.
+   */
+  function buildScissorState(raw, surface, opts = {}) {
     if (!raw || typeof raw !== 'object') {
       throw new XenosRenderStateError(
         'scissor register snapshot missing (params.scissor) — the command processor snapshots ' +
         'PA_SC_WINDOW_SCISSOR_TL/BR, PA_SC_WINDOW_OFFSET and PA_SC_SCREEN_SCISSOR_TL/BR at draw time; ' +
         'refusing to draw with fabricated raster state');
     }
+    const clampToSurface = opts.clampToSurface !== false;
     const width = surface?.width ?? 0, height = surface?.height ?? 0;
-    if (!(width > 0) || !(height > 0)) {
+    if (clampToSurface && (!(width > 0) || !(height > 0))) {
       throw new XenosRenderStateError(`scissor surface has no extent (${width}x${height})`);
     }
     const tl = raw.windowScissorTl >>> 0;
@@ -805,8 +817,10 @@
     tlX = Math.max(tlX, 0); tlY = Math.max(tlY, 0);
     brX = Math.max(brX, tlX); brY = Math.max(brY, tlY);
     // Clamp to the surface — WebGPU validation requires the scissor inside the attachment.
-    const cx = Math.min(tlX, width), cy = Math.min(tlY, height);
-    const cxBr = Math.min(brX, width), cyBr = Math.min(brY, height);
+    const cx = clampToSurface ? Math.min(tlX, width) : tlX;
+    const cy = clampToSurface ? Math.min(tlY, height) : tlY;
+    const cxBr = clampToSurface ? Math.min(brX, width) : brX;
+    const cyBr = clampToSurface ? Math.min(brY, height) : brY;
     return { x: cx, y: cy, width: Math.max(cxBr - cx, 0), height: Math.max(cyBr - cy, 0) };
   }
 
@@ -820,6 +834,13 @@
     RB_DEPTHCONTROL, RB_BLENDCONTROL0, RB_COLORCONTROL,
     RB_BLENDCONTROL1, RB_BLENDCONTROL2, RB_BLENDCONTROL3,
     decodeColorInfo, decodeDepthInfo, decodeBlendControl, blendEnabled, normalizeWriteMask,
+    /**
+     * The WebGPU color target for a guest color format nibble, or null when
+     * no format represents it. `webgpu: null` means the canvas format
+     * (8-bit unorm RGBA) — the guest's k_8_8_8_8 / k_8_8_8_8_GAMMA.
+     * `tier1: true` marks WebGPU's optional "texture-formats-tier1" formats.
+     */
+    colorTargetFor(format) { return COLOR_FORMAT_TARGET[format] ?? null; },
     /** The alpha-test decision from raw RB_COLORCONTROL alone: { compare } or null (xenia's rules: bit 3 enable, bits 0-2 CompareFunction, kAlways disables). */
     decodeAlphaTest(colorControl) {
       const c = colorControl >>> 0;

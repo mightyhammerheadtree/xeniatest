@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import '../../public/js/gpu/xenos_registers.js';
 import '../../public/js/gpu/register_file.js';
 import '../../public/js/gpu/pm4.js';
+import '../../public/js/gpu/clear_state.js';
 import '../../public/js/gpu/command_processor.js';
 import '../../public/js/gpu/render_state.js';
 
