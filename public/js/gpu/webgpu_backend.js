@@ -398,7 +398,7 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       this.boolConstantBuffer = null;    // GPUBuffer, persistent likewise
       this.aluHash = -1;                 // content hash of the last uploaded ALU constants (-1 = never)
       this.boolHash = -1;
-      this.uploads = { indexBuffers: 0, indexBytes: 0, vertexBuffers: 0, vertexBytes: 0, frames: 0, vertexBufferCacheHits: 0, indexBufferCacheHits: 0, constantUploads: 0, presents: 0 };
+      this.uploads = { indexBuffers: 0, indexBytes: 0, vertexBuffers: 0, vertexBytes: 0, frames: 0, vertexBufferCacheHits: 0, indexBufferCacheHits: 0, constantUploads: 0, presents: 0, clears: 0 };
       this._colorTargets = new Map(); // `${format}:${samples}:${w}x${h}` -> { texture, format, sampleCount }
       this._presentPending = false; // an offscreen frame is waiting to be blitted to the canvas
       this._presentPipeline = new Map(); // source format -> { pipeline, bindGroup } for the present blit
@@ -952,7 +952,7 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     }
 
     /** Open (or reuse) the batched frame's pass. Returns the pass — never ends it per draw. */
-    _openFrame(rtState = null) {
+    _openFrame(rtState = null, ops = {}) {
       if (this._frame && this._frame.draws >= XenosWebGpuBackend.MAX_DRAWS_PER_SUBMIT) this._flushFrame();
       // A render pass has one color attachment format: if the guest changed the
       // render-target format mid-frame, end the pass and start a new one. The
@@ -971,9 +971,10 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         const encoder = this.device.createCommandEncoder({ label: 'xenos-frame' });
         const attachment = this._colorAttachment(rtState);
         this._ensureDepthTexture(attachment.sampleCount, rtState?.depthStencil?.format ?? this.depthFormat);
-        const pass = this._beginFramePass(encoder, attachment);
+        const pass = this._beginFramePass(encoder, attachment, ops);
         this._frame = {
           encoder, pass, colorView: attachment.view, draws: 0,
+          attachment,
           colorFormat: attachment.format, sampleCount: attachment.sampleCount, offscreen: attachment.offscreen,
           presentKey: attachment.sourceKey,
         };
@@ -981,35 +982,46 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       return this._frame.pass;
     }
 
-    /** The frame pass descriptor: defined image on the first pass of a frame, load after. */
-    _beginFramePass(encoder, attachment) {
+    /**
+     * The frame pass descriptor.
+     *
+     * The default is the defined-image behaviour: the first pass of a frame
+     * clears the attachments, later passes load their prior contents (the
+     * guest is responsible for clearing RT contents — see the class comment).
+     * `ops` overrides the load ops for a guest clear (WebGPU can only clear
+     * an attachment when a render pass begins) and `ops.preserve` keeps a
+     * multisampled color attachment's content across the pass boundary (a
+     * mid-frame restart must not discard the samples drawn so far).
+     */
+    _beginFramePass(encoder, attachment, ops = {}) {
       const colorView = attachment.view;
       // With MSAA the frame renders into the multisampled attachment and the
       // resolve writes the single-sample target — the multisample content
-      // itself is not needed afterwards.
-      const colorAttachment = this._frameClearColor
-        ? { view: colorView, loadOp: 'load', storeOp: attachment.resolveTarget ? 'discard' : 'store', resolveTarget: attachment.resolveTarget ?? undefined }
-        : { view: colorView, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: attachment.resolveTarget ? 'discard' : 'store', resolveTarget: attachment.resolveTarget ?? undefined };
+      // itself is not needed afterwards (unless the pass is restarted, which
+      // happens for a mid-frame guest clear).
+      const storeOp = (attachment.resolveTarget && !ops.preserve) ? 'discard' : 'store';
+      const colorLoadOp = ops.colorLoadOp ?? (this._frameClearColor ? 'load' : 'clear');
+      const colorAttachment = colorLoadOp === 'clear'
+        ? { view: colorView, clearValue: ops.colorClearValue ?? { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp, resolveTarget: attachment.resolveTarget ?? undefined }
+        : { view: colorView, loadOp: 'load', storeOp, resolveTarget: attachment.resolveTarget ?? undefined };
       this._frameClearColor = true;
       const desc = { colorAttachments: [colorAttachment] };
       if (this.depthView) {
         // A float depth attachment (depth32float) has no stencil plane — the
         // stencil load/store ops must be omitted for it.
         const hasStencil = this.depthAttachmentFormat !== 'depth32float';
-        desc.depthStencilAttachment = this._frameClearDepth
-          ? {
-            view: this.depthView,
-            depthLoadOp: 'load',
-            depthStoreOp: 'store',
-            ...(hasStencil ? { stencilLoadOp: 'load', stencilStoreOp: 'store' } : {}),
-          }
-          : {
-            view: this.depthView,
-            depthLoadOp: 'clear',
-            depthClearValue: 1.0,
-            depthStoreOp: 'store',
-            ...(hasStencil ? { stencilLoadOp: 'clear', stencilClearValue: 0, stencilStoreOp: 'store' } : {}),
-          };
+        const depthLoadOp = ops.depthLoadOp ?? (this._frameClearDepth ? 'load' : 'clear');
+        const depthAttachment = {
+          view: this.depthView,
+          depthLoadOp,
+          depthStoreOp: 'store',
+          ...(hasStencil ? { stencilLoadOp: depthLoadOp, stencilStoreOp: 'store' } : {}),
+        };
+        if (depthLoadOp === 'clear') {
+          depthAttachment.depthClearValue = ops.depthClearValue ?? 1.0;
+          if (hasStencil) depthAttachment.stencilClearValue = ops.stencilClearValue ?? 0;
+        }
+        desc.depthStencilAttachment = depthAttachment;
         this._frameClearDepth = true;
       }
       return encoder.beginRenderPass(desc);
@@ -1469,6 +1481,128 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       pass.draw(3);
       this._finishDraw();
       return;
+    }
+
+    /**
+     * Apply the guest's render-target clear.
+     *
+     * On the Xenos the guest clears a render target through the *copy* path:
+     * RB_COPY_CONTROL's clear-enable bits make the copy clear the copied
+     * region while it resolves eDRAM into guest memory (xenia's
+     * ResolveInfo::IsClearingColor / IsClearingDepth). The command processor
+     * gates that path and hands the decoded clear over.
+     *
+     * WebGPU can only clear an attachment when a render pass *begins*, and
+     * then only in full — so a guest clear restarts the frame's render pass
+     * with the guest's clear value: the cleared attachment is cleared, the
+     * other one loads its previous contents (exactly like xenia's clear,
+     * which touches only the target it names).
+     *
+     * @param {object} params
+     * @param {object} params.renderTargets — the RB_* register snapshot
+     * @param {object} params.clear — { clearingColor, clearingDepth, rect,
+     *   depthClear, colorClear, colorClearLo }
+     */
+    clearRenderTargets({ renderTargets, clear }) {
+      try {
+        return this._clearRenderTargetsImpl({ renderTargets, clear });
+      } catch (e) {
+        // Drop (never submit) the frame being built — a half-cleared frame must
+        // not reach the canvas.
+        this._dropFrame();
+        throw e;
+      }
+    }
+
+    _clearRenderTargetsImpl({ renderTargets, clear }) {
+      if (!this.device) throw new XenosWebGpuError('clearRenderTargets before attach()');
+      if (!this.canvas) throw new XenosWebGpuError('clearRenderTargets requires a canvas (headless rendering into textures is not wired yet)');
+      const rs = globalThis.XenonGpuRenderState;
+      if (!rs) throw new XenosWebGpuError('XenonGpuRenderState is not loaded — public/js/gpu/render_state.js must be loaded before the backend clears a render target');
+      const cs = globalThis.XenonGpuClearState;
+      if (!cs) throw new XenosWebGpuError('XenonGpuClearState is not loaded — public/js/gpu/clear_state.js must be loaded before the backend clears a render target');
+
+      // The render-target state the clear applies to: its color format decides
+      // which attachment is cleared, its depth format decides the depth
+      // attachment (and whether it has a stencil plane).
+      let rtState;
+      try {
+        rtState = rs.buildRenderTargetState(renderTargets, { psExportsColor0: false, psExportsDepth: false });
+      } catch (e) {
+        if (e && e.constructor && e.constructor.name === 'XenosRenderStateError') {
+          throw new XenosWebGpuError(`clearRenderTargets: ${e.message}`);
+        }
+        throw e;
+      }
+      const colorFormatNibble = (renderTargets.colorInfo0 >>> 16) & 0xF;
+      if (clear.clearingColor) {
+        // The clear targets render target 0 — its format must be one this port
+        // can represent (the ROP decode skips the format check when no pixel
+        // shader writes color, but a clear always writes color).
+        const target = rs.colorTargetFor(colorFormatNibble);
+        if (!target) {
+          throw new XenosWebGpuError(
+            `clearRenderTargets: render target 0 has an unknown color format ${colorFormatNibble} — refusing to clear`);
+        }
+        if (target.tier1) {
+          throw new XenosWebGpuError(
+            `clearRenderTargets: render target 0 has format ${rs.decodeColorInfo(renderTargets.colorInfo0).formatName} — WebGPU's ` +
+            `${target.webgpu} is an optional format ("texture-formats-tier1") that this port does not request. Refusing to clear`);
+        }
+      }
+
+      // The clear must cover the whole attachment: WebGPU cannot clear a
+      // sub-rectangle of an attachment.
+      const width = Math.max(1, this.canvas.width | 0);
+      const height = Math.max(1, this.canvas.height | 0);
+      const rect = clear.rect;
+      const covers = rect && rect.x <= 0 && rect.y <= 0 && rect.x + rect.width >= width && rect.y + rect.height >= height;
+      if (!covers) {
+        throw new XenosWebGpuError(
+          `clearRenderTargets: the guest clears the ${rect ? `${rect.width}x${rect.height} rectangle at (${rect.x}, ${rect.y})` : 'empty rectangle'} ` +
+          `of its ${width}x${height} render target — WebGPU can only clear a whole attachment (at the start of a render pass), so a ` +
+          'partial guest clear needs the EDRAM render-target cache (step 7). Refusing to clear');
+      }
+
+      // The guest's clear values, converted exactly like xenia's D3D12
+      // render-target cache converts them.
+      const colorValue = clear.clearingColor
+        ? cs.colorClearValue(colorFormatNibble, clear.colorClear >>> 0, clear.colorClearLo >>> 0)
+        : null;
+      const depthValue = clear.clearingDepth
+        ? cs.depthClearValue((renderTargets.depthInfo >>> 16) & 0x1, clear.depthClear >>> 0)
+        : null;
+
+      // The frame must render into the attachment the clear targets.
+      const attachment = this._colorAttachment(rtState);
+      const wantDepthFormat = rtState?.depthStencil?.format ?? this.depthFormat;
+      if (this._frame && (this._frame.colorFormat !== attachment.format || this._frame.sampleCount !== attachment.sampleCount
+        || this.depthAttachmentFormat !== wantDepthFormat)) {
+        // The guest changed the target (or the depth format) — the frame's
+        // attachments no longer match what the clear targets.
+        this._flushFrame();
+      }
+      const ops = {
+        colorLoadOp: clear.clearingColor ? 'clear' : 'load',
+        colorClearValue: colorValue ? { r: colorValue[0], g: colorValue[1], b: colorValue[2], a: colorValue[3] } : undefined,
+        depthLoadOp: clear.clearingDepth ? 'clear' : 'load',
+        depthClearValue: depthValue ? depthValue.depth : undefined,
+        stencilClearValue: depthValue ? depthValue.stencil : undefined,
+      };
+      if (!this._frame) {
+        // The clear is the first thing this frame does: open the frame with the
+        // guest's clear as its first pass (no wasted pass).
+        this._openFrame(rtState, ops);
+      } else {
+        // A mid-frame clear restarts the pass: WebGPU can only clear an
+        // attachment when a render pass begins. A restarted pass must keep the
+        // multisampled color attachment's content (the samples drawn so far
+        // are still part of the target).
+        const frame = this._frame;
+        frame.pass.end();
+        frame.pass = this._beginFramePass(frame.encoder, frame.attachment, { ...ops, preserve: true });
+      }
+      this.uploads.clears++;
     }
 
     /** Bind the index buffer (if any) and issue the draw, from a fetch-planned pass. */

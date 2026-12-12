@@ -66,6 +66,43 @@
   const ENDIAN_NAMES = Object.freeze(['none', '8in16', '8in32', '16in32']);
 
   /**
+   * Decode one fetch constant (the 2-dword xe_gpu_vertex_fetch_t layout this
+   * port uses).
+   *
+   * @param {(dwordIndex: number) => number} readDword — read register-file
+   *   dword at offset 0x4800 + index (0..191), host order.
+   * @param {number} index — the fetch constant index (0..95).
+   */
+  function decodeVertexFetchConstant(readDword, index) {
+    if (typeof readDword !== 'function') throw new TypeError('decodeVertexFetchConstant requires readDword(index) => u32');
+    const dword0 = readDword(index * 2) >>> 0;
+    const dword1 = readDword(index * 2 + 1) >>> 0;
+    const type = dword0 & 0x3;
+    // xenia's xe_gpu_vertex_fetch_t:
+    //   FetchConstantType type : 2;   // +0
+    //   uint32_t address : 30;        // +2 address in dwords
+    // The guest address is "vfetch_constant.address << 2" (xenia
+    // d3d12_command_processor.cc: shared_memory_->RequestRange(
+    // vfetch_constant.address << 2, vfetch_constant.size << 2)), so the
+    // address field counts *dwords* and has to be shifted left by two to
+    // become a byte address. It is kept inside the 29-bit Xenos physical
+    // address space (512 MiB).
+    const addressDwords = (dword0 >>> 2) & 0x07ffffff;
+    return {
+      index,
+      type,
+      typeName: FETCH_CONSTANT_TYPE[type],
+      /** Byte address of the buffer in the guest's physical memory (29 bits, dword aligned). */
+      baseAddress: (addressDwords << 2) >>> 0,
+      /** GpuSwap endianness of the buffer data (Endian: 0 none, 1 k8in16, 2 k8in32, 3 k16in32). */
+      endian: dword1 & 0x3,
+      endianName: ENDIAN_NAMES[dword1 & 0x3],
+      /** Buffer size in 32-bit words (24 bits). */
+      sizeWords: (dword1 >>> 2) & 0x00FFFFFF,
+    };
+  }
+
+  /**
    * @param {(dwordIndex: number) => number} readDword — read register-file
    *   dword at offset 0x4800 + index (0..191), host order.
    * @returns {Array<object>} 96 fetch constants.
@@ -74,31 +111,7 @@
     if (typeof readDword !== 'function') throw new TypeError('decodeVertexFetchConstants requires readDword(index) => u32');
     const out = new Array(96);
     for (let i = 0; i < 96; i++) {
-      const dword0 = readDword(i * 2) >>> 0;
-      const dword1 = readDword(i * 2 + 1) >>> 0;
-      const type = dword0 & 0x3;
-      // xenia's xe_gpu_vertex_fetch_t:
-      //   FetchConstantType type : 2;   // +0
-      //   uint32_t address : 30;        // +2 address in dwords
-      // The guest address is "vfetch_constant.address << 2" (xenia
-      // d3d12_command_processor.cc: shared_memory_->RequestRange(
-      // vfetch_constant.address << 2, vfetch_constant.size << 2)), so the
-      // address field counts *dwords* and has to be shifted left by two to
-      // become a byte address. It is kept inside the 29-bit Xenos physical
-      // address space (512 MiB).
-      const addressDwords = (dword0 >>> 2) & 0x07ffffff;
-      out[i] = {
-        index: i,
-        type,
-        typeName: FETCH_CONSTANT_TYPE[type],
-        /** Byte address of the buffer in the guest's physical memory (29 bits, dword aligned). */
-        baseAddress: (addressDwords << 2) >>> 0,
-        /** GpuSwap endianness of the buffer data (Endian: 0 none, 1 k8in16, 2 k8in32, 3 k16in32). */
-        endian: dword1 & 0x3,
-        endianName: ENDIAN_NAMES[dword1 & 0x3],
-        /** Buffer size in 32-bit words (24 bits). */
-        sizeWords: (dword1 >>> 2) & 0x00FFFFFF,
-      };
+      out[i] = decodeVertexFetchConstant(readDword, i);
     }
     return out;
   }
@@ -500,6 +513,7 @@
     VERTEX_FORMAT,
     FETCH_CONSTANT_TYPE,
     decodeVertexFetchConstants,
+    decodeVertexFetchConstant,
     analyzeVertexShader,
     mapVertexFormat,
     buildGpuVertexBufferDescriptors,

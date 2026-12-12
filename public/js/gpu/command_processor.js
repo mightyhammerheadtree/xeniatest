@@ -35,6 +35,41 @@
     if (!g) throw new Error('register_file.js must be loaded before command_processor.js');
     return g;
   }
+  function clearState() {
+    const g = globalThis.XenonGpuClearState;
+    if (!g) throw new XenosGpuError('clear_state.js must be loaded before command_processor.js handles a copy-mode clear');
+    return g;
+  }
+  function renderState() {
+    const g = globalThis.XenonGpuRenderState;
+    if (!g) throw new XenosGpuError('render_state.js must be loaded before command_processor.js handles a copy-mode clear');
+    return g;
+  }
+  function vertexFetch() {
+    const g = globalThis.XenonGpuVertexFetch;
+    if (!g) throw new XenosGpuError('vertex_fetch.js must be loaded before command_processor.js handles a copy-mode clear');
+    return g;
+  }
+
+  /**
+   * Read one big-endian u32 from a guest memory view (a DataView or a
+   * Uint8Array), or null when the view is too short.
+   */
+  function readGuestU32(view, byteOffset) {
+    if (view instanceof DataView) {
+      if (byteOffset + 4 > view.byteLength) return null;
+      return view.getUint32(byteOffset, false) >>> 0;
+    }
+    if (view instanceof Uint8Array) {
+      if (byteOffset + 4 > view.length) return null;
+      return ((view[byteOffset] << 24) | (view[byteOffset + 1] << 16) | (view[byteOffset + 2] << 8) | view[byteOffset + 3]) >>> 0;
+    }
+    if (view && view.buffer) {
+      const bytes = new Uint8Array(view.buffer, view.byteOffset ?? 0, view.byteLength ?? view.buffer.byteLength);
+      return readGuestU32(bytes, byteOffset);
+    }
+    return null;
+  }
 
   class XenosGpuError extends Error {}
 
@@ -100,7 +135,7 @@
       this.writebackStartIndex = 0x0A04;
       this.writebackSizeIndex = 0x0A05;
       /** Stats for tests and diagnostics. */
-      this.stats = { packets: 0, draws: 0, constantBytes: 0, memWriteBytes: 0, registerWrites: 0, indirectBuffers: 0, unimplementedTraps: 0 };
+      this.stats = { packets: 0, draws: 0, clears: 0, constantBytes: 0, memWriteBytes: 0, registerWrites: 0, indirectBuffers: 0, unimplementedTraps: 0 };
     }
 
     /**
@@ -817,6 +852,22 @@
         paSuPolyOffsetBackScale: this.registers.read(PA_SU_POLY_OFFSET_BACK_SCALE) >>> 0,
         paSuPolyOffsetBackOffset: this.registers.read(PA_SU_POLY_OFFSET_BACK_OFFSET) >>> 0,
       };
+      const scissor = {
+        windowScissorTl: this.registers.read(PA_SC_WINDOW_SCISSOR_TL) >>> 0,
+        windowScissorBr: this.registers.read(PA_SC_WINDOW_SCISSOR_BR) >>> 0,
+        windowOffset: this.registers.read(PA_SC_WINDOW_OFFSET) >>> 0,
+        screenScissorTl: this.registers.read(PA_SC_SCREEN_SCISSOR_TL) >>> 0,
+        screenScissorBr: this.registers.read(PA_SC_SCREEN_SCISSOR_BR) >>> 0,
+      };
+      // xenia: if PA_SC_VIZ_QUERY has viz_query_ena (bit 0) AND kill_pix_post_hi_z (bit 7),
+      // the draw is an occlusion-query hint and must NOT touch the render target (r6xx/r7xx
+      // VIZ_QUERY). IssueDraw is not called then; other bit combinations draw normally.
+      // xenia checks this BEFORE IssueDraw, so it also skips a copy-mode draw.
+      const vizQuery = this.registers.read(PA_SC_VIZ_QUERY) >>> 0;
+      if ((vizQuery & 0x81) === 0x81) {
+        this.log('debug', `${opcodeName}: draw skipped — PA_SC_VIZ_QUERY enables the query test with kill_pix_post_hi_z (xenia drops such draws; occlusion-vector hint, not an RT write)`);
+        return end;
+      }
       // xenia's IssueDraw gate (D3D12CommandProcessor::IssueDraw):
       //   RB_MODECONTROL.edram_mode (bits 0:2) — xenos::ModeControl:
       //     kIgnore (0)    → the draw is ignored entirely (no fragments),
@@ -830,30 +881,17 @@
         return end;
       }
       if (edramMode === 6 /* kCopy */) {
-        throw new XenosGpuError(
-          `${opcodeName}: the guest issued a render-target copy (RB_MODECONTROL.edram_mode = kCopy) — the copy of the ` +
-          'render target into guest memory (RB_COPY_*) is not implemented in this port (the EDRAM render-target cache, ' +
-          'step 7). Refusing to draw instead of silently dropping the copy');
+        // xenia's IssueCopy -> render_target_cache_->Resolve() -> GetResolveInfo():
+        // the copy moves eDRAM into guest RAM, and RB_COPY_CONTROL's clear-enable
+        // bits clear the copied region on the way. A clear-only guest operation
+        // is therefore a copy whose destination is empty.
+        this._handleCopyMode({ opcodeName, renderTargets, scissor, vertexFetchConstants });
+        return end;
       }
       if (((this.registers.read(RB_SURFACE_INFO) >>> 0) & 0x3fff) === 0) {
         this.log('debug', `${opcodeName}: draw skipped — RB_SURFACE_INFO.surface_pitch is 0 (xenia: "doesn't actually draw")`);
         return end;
       }
-      // xenia: if PA_SC_VIZ_QUERY has viz_query_ena (bit 0) AND kill_pix_post_hi_z (bit 7),
-      // the draw is an occlusion-query hint and must NOT touch the render target (r6xx/r7xx
-      // VIZ_QUERY). IssueDraw is not called then; other bit combinations draw normally.
-      const vizQuery = this.registers.read(PA_SC_VIZ_QUERY) >>> 0;
-      if ((vizQuery & 0x81) === 0x81) {
-        this.log('debug', `${opcodeName}: draw skipped — PA_SC_VIZ_QUERY enables the query test with kill_pix_post_hi_z (xenia drops such draws; occlusion-vector hint, not an RT write)`);
-        return end;
-      }
-      const scissor = {
-        windowScissorTl: this.registers.read(PA_SC_WINDOW_SCISSOR_TL) >>> 0,
-        windowScissorBr: this.registers.read(PA_SC_WINDOW_SCISSOR_BR) >>> 0,
-        windowOffset: this.registers.read(PA_SC_WINDOW_OFFSET) >>> 0,
-        screenScissorTl: this.registers.read(PA_SC_SCREEN_SCISSOR_TL) >>> 0,
-        screenScissorBr: this.registers.read(PA_SC_SCREEN_SCISSOR_BR) >>> 0,
-      };
       const draw = backendOrTrap(this.backend, 'draw', opcodeName);
       draw({
         primType: di.primType,
@@ -881,6 +919,143 @@
       });
       this.stats.draws++;
       return end;
+    }
+
+    /**
+     * The copy-mode draw (RB_MODECONTROL.edram_mode = kCopy) — xenia's
+     * IssueCopy(): the render target is resolved out of eDRAM into guest
+     * memory, and RB_COPY_CONTROL's clear-enable bits clear the copied region
+     * on the way (xenia gpu/draw_util.h ResolveInfo::IsClearingColor /
+     * IsClearingDepth).
+     *
+     * This port implements the CLEAR half of that operation (the guest's
+     * render-target clear, step 7 of docs/PORTING_ROADMAP.md): a copy whose
+     * destination is empty clears the render target instead of copying it. A
+     * copy that really moves data into guest memory is still refused loudly —
+     * the EDRAM render-target cache is what implements it.
+     */
+    _handleCopyMode({ opcodeName, renderTargets, scissor, vertexFetchConstants }) {
+      const cs = clearState();
+      const copy = cs.decodeCopyControl(this.registers.read(cs.RB_COPY_CONTROL));
+      if (!copy.clearingColor && !copy.clearingDepth) {
+        throw new XenosGpuError(
+          `${opcodeName}: the guest issued a render-target copy (RB_MODECONTROL.edram_mode = kCopy) — copying the ` +
+          'render target into guest memory (RB_COPY_*) is not implemented in this port (the EDRAM render-target cache, ' +
+          'step 7). Refusing to draw instead of silently dropping the copy');
+      }
+      // xenia's GetResolveInfo refuses any copy command but kRaw/kConvert.
+      if (copy.copyCommand !== cs.COPY_COMMAND_RAW && copy.copyCommand !== cs.COPY_COMMAND_CONVERT) {
+        throw new XenosGpuError(
+          `${opcodeName}: RB_COPY_CONTROL.copy_command = ${copy.copyCommand} — xenia only supports kRaw (0) and ` +
+          'kConvert (1) for a resolve/clear ("Unsupported resolve copy command"). Refusing to clear');
+      }
+      // xenia: IsClearingColor() is suppressed when the copy source is the
+      // depth target; a color clear names the render target it clears.
+      if (copy.clearingColor && copy.copySrcSelect !== 0) {
+        throw new XenosGpuError(
+          `${opcodeName}: the guest clears color render target ${copy.copySrcSelect} — this port renders into render ` +
+          'target 0 only (multiple render targets are EDRAM render-target-cache work, step 7). Refusing to clear');
+      }
+      // xenia: "copy_dest_extent_length may be zero … clearing may still be
+      // done, but copying must be dropped" — a destination height of zero
+      // means the copy writes no memory at all.
+      const dest = cs.decodeCopyDestPitch(this.registers.read(cs.RB_COPY_DEST_PITCH));
+      if (dest.copyDestHeight !== 0) {
+        throw new XenosGpuError(
+          `${opcodeName}: the guest asked for a render-target copy into guest memory (RB_COPY_DEST_PITCH.copy_dest_height ` +
+          `= ${dest.copyDestHeight}) together with a clear — the copy is not implemented in this port (the EDRAM ` +
+          'render-target cache, step 7). Refusing to clear');
+      }
+      const rect = this._copyClearRect({ opcodeName, scissor, vertexFetchConstants, renderTargets });
+      const clear = {
+        clearingColor: copy.clearingColor,
+        clearingDepth: copy.clearingDepth,
+        rect,
+        // The guest's clear values (xenia's rb_depth_clear / rb_color_clear /
+        // rb_color_clear_lo, copied into the resolve information).
+        depthClear: this.registers.read(cs.RB_DEPTH_CLEAR) >>> 0,
+        colorClear: this.registers.read(cs.RB_COLOR_CLEAR) >>> 0,
+        colorClearLo: this.registers.read(cs.RB_COLOR_CLEAR_LO) >>> 0,
+      };
+      const clearRenderTargets = backendOrTrap(this.backend, 'clearRenderTargets', opcodeName);
+      clearRenderTargets({ renderTargets, clear });
+      this.stats.clears++;
+    }
+
+    /**
+     * The rectangle the guest's copy (and therefore its clear) covers.
+     *
+     * xenia's GetResolveInfo reads it from the guest's vertex fetch 0 buffer:
+     * "Vertices to use are always in vf0, and are written by the CPU" — three
+     * 2-component vertices whose bounding box, in 16.8 fixed point, is the
+     * copy/clear rectangle (top-left rasterization rule, window offset,
+     * scissor clamp, 8-pixel alignment, surface-pitch clamp).
+     */
+    _copyClearRect({ opcodeName, scissor, vertexFetchConstants, renderTargets }) {
+      const cs = clearState();
+      const vf = vertexFetch();
+      // Only fetch constant 0 is needed here (xenia's GetResolveInfo reads the
+      // copy rectangle from it) — decoding all 96 would allocate for nothing.
+      const fetch0 = vf.decodeVertexFetchConstant((i) => vertexFetchConstants[i], 0);
+      if (fetch0.type !== 3 /* kVertex */) {
+        throw new XenosGpuError(
+          `${opcodeName}: the guest's copy/clear rectangle is defined by its vertex fetch 0 buffer, but fetch constant 0 ` +
+          `is "${fetch0.typeName}" — xenia requires a vertex fetch of three 2-component vertices there. Refusing to clear`);
+      }
+      if (fetch0.sizeWords !== 6) {
+        throw new XenosGpuError(
+          `${opcodeName}: the guest's vertex fetch 0 buffer holds ${fetch0.sizeWords} words — xenia's copy/clear rectangle ` +
+          'needs exactly 6 (three 2-component vertices). Refusing to clear');
+      }
+      if (typeof this.readGuestMemory !== 'function') {
+        throw new XenosGpuError(
+          `${opcodeName}: the guest's copy/clear rectangle lives in guest memory, but no guest memory reader is wired. ` +
+          'Refusing to clear');
+      }
+      const view = this.readGuestMemory(fetch0.baseAddress >>> 0);
+      if (!view) {
+        throw new XenosGpuError(
+          `${opcodeName}: the guest's copy/clear rectangle buffer at guest physical 0x${(fetch0.baseAddress >>> 0).toString(16)} ` +
+          'is not mapped. Refusing to clear');
+      }
+      const vertices = [];
+      for (let i = 0; i < 6; i++) {
+        const be = readGuestU32(view, i * 4);
+        if (be === null) {
+          throw new XenosGpuError(
+            `${opcodeName}: the guest's copy/clear rectangle buffer at guest physical 0x${(fetch0.baseAddress >>> 0).toString(16)} ` +
+            'is too short for the three vertices xenia reads. Refusing to clear');
+        }
+        vertices.push(cs.floatFromBits(pm4().gpuSwap32(be, fetch0.endian | 0)));
+      }
+      // xenia: the half-pixel offset is reversed ("most vertices have a
+      // negative half-pixel offset applied, which we reverse") when the
+      // guest's pixel centre is kD3DZero (PA_SU_VTX_CNTL.pix_center clear).
+      const pixCenter = (this.registers.read(0x2302 /* PA_SU_VTX_CNTL */) >>> 0) & 0x1;
+      const halfPixelOffset = pixCenter === 0 ? 0.5 : 0.0;
+      // xenia's GetResolveInfo clamps the rectangle with the *unclamped*
+      // scissor (GetScissor(regs, scissor, false)).
+      const rs = renderState();
+      const decodedScissor = rs.buildScissorState(scissor, null, { clampToSurface: false });
+      const scModeCntl = this.registers.read(0x2205 /* PA_SU_SC_MODE_CNTL */) >>> 0;
+      const windowOffset = this.registers.read(0x2080 /* PA_SC_WINDOW_OFFSET */) >>> 0;
+      const s15 = (v) => { v &= 0x7fff; return v & 0x4000 ? v - 0x8000 : v; };
+      const rect = cs.deriveCopyRect({
+        vertices,
+        halfPixelOffset,
+        windowOffsetX: s15(windowOffset),
+        windowOffsetY: s15(windowOffset >>> 16),
+        // PA_SU_SC_MODE_CNTL.vtx_window_offset_enable (bit 16).
+        vtxWindowOffsetEnable: ((scModeCntl >>> 16) & 0x1) !== 0,
+        scissor: decodedScissor,
+        surfacePitch: (renderTargets.surfaceInfo >>> 0) & 0x3fff,
+      });
+      if (!rect) {
+        throw new XenosGpuError(
+          `${opcodeName}: the guest's copy/clear rectangle is empty (the copy source rectangle, the scissor and the ` +
+          'surface pitch do not overlap). Nothing to clear');
+      }
+      return rect;
     }
   }
 
