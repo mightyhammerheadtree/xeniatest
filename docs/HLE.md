@@ -93,6 +93,14 @@ Nothing about them is uploaded; everything happens client-side.
 | 0x0130 | `RtlLeaveCriticalSection` | recursion-aware; unlocking a section not owned by the current thread traps loudly |
 | 0x0141 | `RtlTryEnterCriticalSection` | returns 1 on acquire/recurse, 0 when locked elsewhere |
 | 0x0195 | `XexGetModuleHandle` | `NULL` name → synthetic main-module handle (`STATUS_SUCCESS`); name lookup → `X_STATUS_OBJECT_NAME_NOT_FOUND` (not implemented, refuses to fabricate a module) |
+| 0x03FA | `RtlCreateHeap` | creates a heap header inside the managed guest heap and returns its address as the handle; reserved heaps and commit routines are not supported (NULL) |
+| 0x03FB | `RtlDestroyHeap` | releases every block plus the header; returns NULL on success |
+| 0x03FC | `RtlAllocateHeap` | 16-byte granular block from the managed heap; `HEAP_ZERO_MEMORY` clears it |
+| 0x03FD | `RtlAllocateHeapSlowly` | same as `RtlAllocateHeap` (a single-threaded host has no lock contention) |
+| 0x03FE | `RtlReAllocateHeap` | allocates a new block and copies the old contents over; a new size of 0 frees the block and returns NULL |
+| 0x03FF | `RtlFreeHeap` | releases a block; TRUE on success, 0 for an unknown block |
+| 0x0400 | `RtlFreeHeapSlowly` | same as `RtlFreeHeap` |
+| 0x0401 | `RtlSizeHeap` | bytes currently committed to the heap; `(SIZE_T)-1` for an unknown heap |
 | 0x01B6 | `VdEnableRingBufferRPtrWriteBack` | forwards `(ptr, block_size_log2)` to `globalThis.XenonGpuHost` (public/js/gpu/gpu_host.js); traps loudly when no GPU host is attached |
 | 0x01C3 | `VdInitializeRingBuffer` | forwards `(ptr, size_log2)` to `globalThis.XenonGpuHost` (zeroes the ring like xenia, seeds the read pointer); traps loudly when no GPU host is attached |
 
@@ -113,6 +121,22 @@ Critical sections are implemented with **single-threaded host semantics**:
 the recompiled guest runs on one WASM thread, so `Enter`/`Leave`/`TryEnter`
 model recursion and lock counts exactly, and a genuine contention or
 unbalanced unlock throws an `HleError` instead of deadlocking silently.
+
+### The `Rtl*Heap` family
+
+The `Rtl*Heap` exports (`0x3FA`–`0x401`) sit on top of the same managed
+guest heap. `RtlCreateHeap` carves a 0x40-byte header out of it and hands
+the header's address back as the heap handle; the header records the
+creation flags, the maximum size and the committed size. `RtlAllocateHeap`
+and `RtlAllocateHeapSlowly` carve a 16-byte granular block from that arena
+and return its address, so the guest can use it as ordinary memory.
+`HEAP_ZERO_MEMORY` (in the call flags or in the creation flags) clears the
+block first. `RtlReAllocateHeap` copies the old contents into a fresh block
+(a new size of 0 frees it and returns NULL), `RtlFreeHeap` /
+`RtlFreeHeapSlowly` release a block, and `RtlSizeHeap` reports the bytes
+currently committed to the heap. Unknown heap handles are refused (NULL /
+`(SIZE_T)-1`) instead of corrupting the arena. Reserved heaps and commit
+routines are not supported and return NULL with a log line.
 
 ### The GPU host hook (Vd* exports)
 
