@@ -892,20 +892,31 @@ Object.assign(FragmentCompiler.prototype, {
     }
 
     // ===== FP =====
+    // Operand roles follow the IBM AIX Assembler Language Reference:
+    //   A-form  fadd/fsub/fdiv : FRT <- FRA op FRB      (FRC reserved)
+    //           fmul           : FRT <- FRA * FRC      (FRB reserved)
+    //           fmadd/fmsub    : FRT <- (FRA * FRC) +/- FRB
+    //           fnmadd/fnmsub  : FRT <- -((FRA * FRC) +/- FRB)
+    //           fsel           : FRT <- (FRA >= 0) ? FRC : FRB
+    //   X-form  fmr/fneg/fabs/fnabs/frsp/fsqrt : FRT <- op(FRB)
+    //           fcmpu/fcmpo                      : CRFD <- compare(FRA, FRB)
     if (name === 'lfd' || name === 'lfs') return this.emitFpLoad(insn, name === 'lfd' ? 8 : 4);
     if (name === 'stfd' || name === 'stfs') return this.emitFpStore(insn, name === 'stfd' ? 8 : 4);
-    if (name === 'fmr') return [...O.global_get(32 + insn.FRA), ...O.global_set(32 + insn.FRT)];
-    if (name === 'fneg') return [...O.global_get(32 + insn.FRA), O.f64_neg, ...O.global_set(32 + insn.FRT)];
-    if (name === 'fabs') return [...O.global_get(32 + insn.FRA), O.f64_abs, ...O.global_set(32 + insn.FRT)];
-    if (name === 'frsp') return [...O.global_get(32 + insn.FRA), O.f32_demote_f64, O.f64_promote_f32, ...O.global_set(32 + insn.FRT)];
-    if (name === 'fadd' || name === 'fadds') return this.emitFpBin(insn, O.f64_add);
-    if (name === 'fsub' || name === 'fsubs') return this.emitFpBin(insn, O.f64_sub);
-    if (name === 'fmul' || name === 'fmuls') return this.emitFpBin(insn, O.f64_mul);
-    if (name === 'fdiv' || name === 'fdivs') return this.emitFpBin(insn, O.f64_div);
-    if (name === 'fmadd' || name === 'fmadds') {
-      return [...O.global_get(32 + insn.FRA), ...O.global_get(32 + (insn.FRC ?? 0)), O.f64_mul,
-              ...O.global_get(32 + insn.FRB), O.f64_add, ...O.global_set(32 + insn.FRT)];
+    if (name === 'fmr') return [...O.global_get(32 + insn.FRB), ...O.global_set(32 + insn.FRT)];
+    if (name === 'fneg') return [...O.global_get(32 + insn.FRB), O.f64_neg, ...O.global_set(32 + insn.FRT)];
+    if (name === 'fabs') return [...O.global_get(32 + insn.FRB), O.f64_abs, ...O.global_set(32 + insn.FRT)];
+    if (name === 'fnabs') return [...O.global_get(32 + insn.FRB), O.f64_abs, O.f64_neg, ...O.global_set(32 + insn.FRT)];
+    if (name === 'frsp') return this.emitFpRound(insn);
+    if (name === 'fsqrt') return [...O.global_get(32 + insn.FRB), O.f64_sqrt, ...O.global_set(32 + insn.FRT)];
+    if (name === 'fadd' || name === 'fadds') return this.emitFpBin(insn, O.f64_add, O.f32_add, insn.FRA, insn.FRB);
+    if (name === 'fsub' || name === 'fsubs') return this.emitFpBin(insn, O.f64_sub, O.f32_sub, insn.FRA, insn.FRB);
+    if (name === 'fmul' || name === 'fmuls') return this.emitFpBin(insn, O.f64_mul, O.f32_mul, insn.FRA, insn.FRC);
+    if (name === 'fdiv' || name === 'fdivs') return this.emitFpBin(insn, O.f64_div, O.f32_div, insn.FRA, insn.FRB);
+    if (name === 'fmadd' || name === 'fmadds' || name === 'fmsub' || name === 'fmsubs' ||
+        name === 'fnmadd' || name === 'fnmadds' || name === 'fnmsub' || name === 'fnmsubs') {
+      return this.emitFpFused(insn);
     }
+    if (name === 'fsel') return this.emitFpSel(insn);
     if (name === 'fcmpu' || name === 'fcmpo') return this.emitFpCmp(insn);
 
     return this.unimplInsn(insn);
@@ -1181,22 +1192,87 @@ Object.assign(FragmentCompiler.prototype, {
     return out;
   },
 
-  emitFpBin(insn, op) {
-    return [...O.global_get(32 + insn.FRA), ...O.global_get(32 + insn.FRB), op, ...O.global_set(32 + insn.FRT)];
+  /**
+   * A-form binary FP op (fadd/fsub/fmul/fdiv).
+   * The single-precision forms are evaluated with WebAssembly's f32 ops, so
+   * the result is rounded to single precision exactly once (the ISA rounds
+   * the completed operation under FPSCR.RN); the FPR holds the result
+   * widened back to double precision ("the result is in single-precision
+   * format, stored in double-precision format in the FPR").
+   */
+  emitFpBin(insn, op, op32, srcA, srcB) {
+    const a = [...O.global_get(32 + srcA)];
+    const b = [...O.global_get(32 + srcB)];
+    const out = insn.single
+      ? [...a, O.f32_demote_f64, ...b, O.f32_demote_f64, op32, O.f64_promote_f32]
+      : [...a, ...b, op];
+    out.push(...O.global_set(32 + insn.FRT));
+    return out;
+  },
+
+  /**
+   * A-form fused multiply-add.
+   *
+   * The ISA defines the negated forms as the *completed* add/subtract with
+   * the result negated, with the rounding happening before the negation:
+   *   fmadd  : FRT <-  (FRA * FRC) + FRB
+   *   fmsub  : FRT <-  (FRA * FRC) - FRB
+   *   fnmadd : FRT <- -((FRA * FRC) + FRB)
+   *   fnmsub : FRT <- -((FRA * FRC) - FRB)
+   */
+  emitFpFused(insn) {
+    const single = insn.single;
+    const negate = insn.name.startsWith('fnm');
+    const subtract = insn.name.includes('msub');
+    const a = [...O.global_get(32 + insn.FRA)];
+    const c = [...O.global_get(32 + insn.FRC)];
+    const b = [...O.global_get(32 + insn.FRB)];
+    if (single) {
+      // WebAssembly has no fused multiply-add, so the single-precision fused
+      // forms are evaluated in f64 with f32-precision operands (the product
+      // of two f32 values is exact in f64) and rounded once at the end.
+      for (const o of [a, c, b]) o.push(O.f32_demote_f64, O.f64_promote_f32);
+    }
+    const out = [...a, ...c, O.f64_mul, ...b, subtract ? O.f64_sub : O.f64_add];
+    if (single) out.push(O.f32_demote_f64, O.f64_promote_f32);
+    if (negate) out.push(O.f64_neg);
+    out.push(...O.global_set(32 + insn.FRT));
+    return out;
+  },
+
+  /** fsel: FRT <- (FRA >= 0) ? FRC : FRB. A NaN FRA selects FRB. */
+  emitFpSel(insn) {
+    return [
+      ...O.global_get(32 + insn.FRA), O.f64_const(0.0), O.f64_ge,
+      O.if_(0x7c),
+      ...O.global_get(32 + insn.FRC),
+      O.else,
+      ...O.global_get(32 + insn.FRB),
+      O.end,
+      ...O.global_set(32 + insn.FRT),
+    ];
+  },
+
+  /** frsp: round the double in FRB to single precision (kept in FPR as double). */
+  emitFpRound(insn) {
+    return [
+      ...O.global_get(32 + insn.FRB), O.f32_demote_f64, O.f64_promote_f32,
+      ...O.global_set(32 + insn.FRT),
+    ];
   },
 
   emitFpCmp(insn) {
-    // FL-form: bits 21-25 = BF<<2 | 00 — the decoder exposes them as FRT.
-    const BF = ((insn.FRT ?? 0) >>> 2) & 7;
+    // FL-form: CRFD lives in bits 23-25 of the RT field.
+    const BF = (insn.CRFD ?? ((insn.FRT ?? 0) >>> 2)) & 7;
     const FRA = insn.FRA, FRB = insn.FRB;
     return [
       ...O.global_get(32 + FRA), ...O.global_get(32 + FRB), O.f64_lt, O.i32_const(3), O.i32_shl,
       ...O.global_get(32 + FRA), ...O.global_get(32 + FRB), O.f64_gt, O.i32_const(2), O.i32_shl, O.i32_or,
       ...O.global_get(32 + FRA), ...O.global_get(32 + FRB), O.f64_eq, O.i32_const(1), O.i32_shl, O.i32_or,
-      // so = unordered
+      // so = unordered (either operand is a NaN)
       ...O.global_get(32 + FRA), ...O.global_get(32 + FRA), O.f64_ne,
       ...O.global_get(32 + FRB), ...O.global_get(32 + FRB), O.f64_ne, O.i32_or, O.i32_or,
-      ...this.crStoreFieldBits(BF),
+      ...this.lifter.crStoreFieldBits(BF),
     ];
   },
 
@@ -1294,6 +1370,9 @@ export function recompileImage(arena, entry, opts = {}) {
   // return values back into it — JS cannot otherwise reach wasm globals).
   L.b.addExport('memory', 2, 0);
   L.b.addExport('r3', 3, 3); // export kind 3 = global, index 3 = r3
+  // `cr` is exported too so callers (tests, debug UI) can inspect the
+  // condition register after a run.
+  L.b.addExport('cr', 3, G.CR);
   for (const addr of sorted) {
     L.b.addExport('fn_' + addr.toString(16), 0, fnIndex.get(addr));
   }
