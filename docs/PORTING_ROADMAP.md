@@ -26,7 +26,7 @@ Reality constraints:
 - Save/restore stub detection + VMX64 stub synthesis (XenonRecomp-style): uniform `std`/`ld` (DS-form) and `stfd`/`lfd` (D-form) sequences ending at r31/f31 + `blr`, and the self-contained `li r11, slot; stvx|lvx(128) vN, r11, r12` pair sequences (vmx14: opcode 31 XO 103/231; vmx64: opcode 4 XO 195/451, VDS128 split register field) are matched in the code sections; every mid-entry is seeded. FPR/GPR stubs lift natively; VMX stubs are synthesized (save = zero-filled save slots, restore = no-op) since the lifter has no VMX model — real VMX compute instructions still trap loudly. Two more lifter silent-misrun bugs surfaced and were fixed: `ld`/`lfd` never returned memory contents (the `bswap64Seq` reads its value from the EA local; the load deposited into the other local, so both returned `bswap64(ea)`).
 
 ### M1 — Coverage (next)
-- FP arithmetic (fadd/fsub/fmul/fdiv/fmadd/fmsub/fnmadd/fnmsub), fcmp wired and runtime-tested against xenia semantics.
+- ✅ FP arithmetic and compares, runtime-tested against xenia semantics: the decoder now splits the FP **A-form** (`0xfc00003e`, FRC preserved) from the **X-form** (`0xfc0007fe`); `fadd(s)`, `fsub(s)`, `fmul(s)`, `fdiv(s)`, the fused forms (`fmadd`/`fmsub`/`fnmadd`/`fnmsub`, computing `(FRA × FRC) ± FRB` with the negated forms negating the *completed* add/subtract, as the AIX reference and xenia do), `fsel` (FRB for a negative or NaN FRA), `fmr`, `fneg`, `fabs`, `fnabs`, `frsp` and `fsqrt` lift to WebAssembly FP ops; the single-precision forms are evaluated with WebAssembly's f32 ops so the result is rounded once; `fcmpu`/`fcmpo` (mask `0xfc0007fe`, CRFD from RT>>2, L from bit 21) write the LT/GT/EQ/SO bits into the guest CR; the integer `cmp`/`cmpl` masks were corrected the same way. Covered by `core/tests/test_ppc_decode.mjs` (decoder/assembler agreement) and `core/tests/test_ppc_fp.mjs` (real WebAssembly execution).
 - Mulhd/mulhdu, `ldx`/`stwx` family audit, `endsWithControl` fall-through fix, more rotate/mask forms.
 - Count traps by opcode across a corpus of homebrew; each closed trap class is a commit.
 
@@ -34,9 +34,9 @@ Reality constraints:
 - ✅ XEX2 `IMPORT_LIBRARIES` parsing; import thunks resolved to `{ module, ordinal, name }` via xenia's export tables (2918 known exports) at image load.
 - ✅ Retail-key decrypt + BASIC decompress; devkit fallback; loud LZX/DELTA rejection.
 - ✅ HLE host (`hle.js`): full PPC context snapshot (r0..r31, big-endian) before every import call; args r3..r10 then stack; return in `r3` (exported wasm global, host-writes).
-- ✅ Implemented (xboxkrnl): DbgPrint (variadic formatter), KeBugCheck(Ex), KeQuerySystemTime/PerformanceFrequency/InterruptTime, NtYieldExecution, RtlCompareMemory(Ulong), RtlFillMemoryUlong.
+- ✅ Implemented (xboxkrnl): DbgPrint (variadic formatter), KeBugCheck(Ex), KeQuerySystemTime/PerformanceFrequency/InterruptTime, NtYieldExecution, RtlCompareMemory(Ulong), RtlFillMemoryUlong, the critical-section family, the `RtlInit*String` pair, `XexGetModuleHandle`, the `Vd*` ring-buffer pair and the **`Rtl*Heap` family** (`RtlCreateHeap`/`RtlDestroyHeap`/`RtlAllocateHeap(Slowly)`/`RtlReAllocateHeap`/`RtlFreeHeap(Slowly)`/`RtlSizeHeap`) on top of the managed guest heap.
 - ✅ Exported-zip parity: the same host wiring runs in-page, in node `run.js`, and in the `file://` runner (synthetic retail/devkit XEX2 in CI).
-- Next increments: thread create/suspend/resume, heap (RtlAllocateHeap family), TLS, synchronization objects, file I/O against browser storage; `sc` dispatch once a guest needs it.
+- Next increments: thread create/suspend/resume, TLS, synchronization objects, file I/O against browser storage; `sc` dispatch once a guest needs it.
 - Milestone gate: a signed homebrew executable reaches its entry point and returns from `XeCrypt`/`Rtl*` stubs cleanly.
 
 ### M3 — AltiVec/VMX

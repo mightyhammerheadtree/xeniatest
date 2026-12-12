@@ -30,7 +30,7 @@ const X31 = [
   [0x7c000030, 0xfc0007fe, 'slw'],
   [0x7c000036, 0xfc0007fe, 'sld'],
   [0x7c000038, 0xfc0007fe, 'and'],
-  [0x7c000040, 0xfc000bfe, 'cmpl'],
+  [0x7c000040, 0xfc0007fe, 'cmpl'],
   [0x7c000050, 0xfc0007fe, 'subf'],
   [0x7c000078, 0xfc0007fe, 'andc'],
   [0x7c000092, 0xfc0007fe, 'mulhd'],
@@ -70,35 +70,71 @@ const X31 = [
   [0x7c0007b4, 0xfc0007fe, 'extsw'],
 ];
 
-const FP = [
-  [0xec000024, 0xfc0007fe, 'fdivs'],
-  [0xec000028, 0xfc0007fe, 'fsubs'],
-  [0xec00002a, 0xfc0007fe, 'fadds'],
-  [0xec000032, 0xfc0007fe, 'fmuls'],
-  [0xec000038, 0xfc0007fe, 'fmsubs'],
-  [0xec00003a, 0xfc0007fe, 'fmadds'],
-  [0xec00003c, 0xfc0007fe, 'fnmsubs'],
-  [0xec00003e, 0xfc0007fe, 'fnmadds'],
+/**
+ * A-form floating point (primary opcode 59 = single precision, 63 = double).
+ *
+ *   31 29 26 | 25 21 | 20 16 | 15 11 | 10  6 |  5  1 | 0
+ *      op    |  FRT  |  FRA  |  FRB  |  FRC  |  XO   |Rc
+ *
+ * The A-form extended opcode is only five bits wide (XO = bits 1-5), so the
+ * match mask must NOT cover the FRC field (bits 10-6) — fused multiply-adds
+ * and fsel take their third operand from there. Masking it away (as an
+ * X-form mask does) makes every A-form instruction with a non-zero FRC
+ * undecodable.
+ */
+const FP_A = [
+  [0xec000024, 0xfc00003e, 'fdivs'],
+  [0xec000028, 0xfc00003e, 'fsubs'],
+  [0xec00002a, 0xfc00003e, 'fadds'],
+  [0xec000030, 0xfc00003e, 'fres'],
+  [0xec000032, 0xfc00003e, 'fmuls'],
+  [0xec000038, 0xfc00003e, 'fmsubs'],
+  [0xec00003a, 0xfc00003e, 'fmadds'],
+  [0xec00003c, 0xfc00003e, 'fnmsubs'],
+  [0xec00003e, 0xfc00003e, 'fnmadds'],
+  [0xfc000024, 0xfc00003e, 'fdiv'],
+  [0xfc000028, 0xfc00003e, 'fsub'],
+  [0xfc00002a, 0xfc00003e, 'fadd'],
+  [0xfc00002e, 0xfc00003e, 'fsel'],
+  [0xfc000032, 0xfc00003e, 'fmul'],
+  [0xfc000034, 0xfc00003e, 'frsqrte'],
+  [0xfc000038, 0xfc00003e, 'fmsub'],
+  [0xfc00003a, 0xfc00003e, 'fmadd'],
+  [0xfc00003c, 0xfc00003e, 'fnmsub'],
+  [0xfc00003e, 0xfc00003e, 'fnmadd'],
+];
+
+/**
+ * X-form floating point (primary opcode 63 only).
+ *
+ *   31 29 26 | 25 21 | 20 16 | 15 11 | 10      1 | 0
+ *      op    |  FRT  |  FRA  |  FRB  |   XO (10)  |Rc
+ *
+ * Here the extended opcode really is ten bits wide, so the mask covers
+ * bits 1-10.
+ */
+const FP_X = [
   [0xfc000000, 0xfc0007fe, 'fcmpu'],
   [0xfc000018, 0xfc0007fe, 'frsp'],
-  [0xfc000024, 0xfc0007fe, 'fdiv'],
-  [0xfc000028, 0xfc0007fe, 'fsub'],
-  [0xfc00002a, 0xfc0007fe, 'fadd'],
-  [0xfc000032, 0xfc0007fe, 'fmul'],
-  [0xfc000038, 0xfc0007fe, 'fmsub'],
-  [0xfc00003a, 0xfc0007fe, 'fmadd'],
-  [0xfc00003c, 0xfc0007fe, 'fnmsub'],
-  [0xfc00003e, 0xfc0007fe, 'fnmadd'],
+  [0xfc00002c, 0xfc0007fe, 'fsqrt'],
   [0xfc000040, 0xfc0007fe, 'fcmpo'],
   [0xfc000050, 0xfc0007fe, 'fneg'],
   [0xfc000090, 0xfc0007fe, 'fmr'],
   [0xfc000210, 0xfc0007fe, 'fabs'],
+  [0xfc000110, 0xfc0007fe, 'fnabs'],
 ];
+
+/** Single-precision (result rounded to f32) forms. */
+const FP_SINGLE = new Set([
+  'fadds', 'fsubs', 'fmuls', 'fdivs', 'fmadds', 'fmsubs', 'fnmadds', 'fnmsubs', 'fres',
+]);
 
 const X31_MAP = new Map(X31.map(([b, m, n]) => [(b & m) >>> 0, n]));
 const X31_MASKS = X31.map(([b, m]) => [b >>> 0, m >>> 0]);
-const FP_MAP = new Map(FP.map(([b, m, n]) => [(b & m) >>> 0, n]));
-const FP_MASKS = FP.map(([b, m]) => [b >>> 0, m >>> 0]);
+const FP_A_MAP = new Map(FP_A.map(([b, m, n]) => [(b & m) >>> 0, n]));
+const FP_A_MASKS = FP_A.map(([b, m]) => [b >>> 0, m >>> 0]);
+const FP_X_MAP = new Map(FP_X.map(([b, m, n]) => [(b & m) >>> 0, n]));
+const FP_X_MASKS = FP_X.map(([b, m]) => [b >>> 0, m >>> 0]);
 
 function matchMasked(word, masks, map) {
   for (const [base, mask] of masks) {
@@ -218,8 +254,11 @@ export function decodeInstruction(word, address) {
     case 31: {
       const name = matchMasked(word, X31_MASKS, X31_MAP);
       const base = { RT, RA, RB, XO: (word >>> 1) & 0x3ff, OE, Rc, CRFD: (word >>> 23) & 7 };
-      if (name === 'cmp' || name === 'cmpl') base.CRFD = (word >>> 23) & 7;
-      if (name === 'cmp' || name === 'cmpl') base.L = OE;
+      if (name === 'cmp' || name === 'cmpl') {
+        // X-form compare: CRFD = bits 23-25, L = bit 21 (not the OE bit).
+        base.CRFD = (word >>> 23) & 7;
+        base.L = (word >>> 21) & 1;
+      }
       if (name === 'mfspr' || name === 'mtspr') base.SPR = sprOf(word);
       return a(name ?? ('x31_' + ((word >>> 1) & 0x3ff).toString(16)), base);
     }
@@ -251,9 +290,21 @@ export function decodeInstruction(word, address) {
       return a('ds62_' + XO, { RT, RA, SIMM: dsOffset(word) });
     }
     case 59: case 63: {
-      const name = matchMasked(word, FP_MASKS, FP_MAP);
-      return a(name ?? ('f_' + ((word >>> 1) & 0x3ff).toString(16)),
-        { FRT: RT, FRA: RA, FRB: RB, FRC: (word >>> 6) & 31, XO: (word >>> 1) & 0x3ff, Rc, single: op === 59 });
+      // Opcode 63 hosts both A- and X-form FP instructions; their extended
+      // opcode ranges do not overlap, so X-form is tried first.
+      const name = op === 59
+        ? matchMasked(word, FP_A_MASKS, FP_A_MAP)
+        : (matchMasked(word, FP_X_MASKS, FP_X_MAP) ?? matchMasked(word, FP_A_MASKS, FP_A_MAP));
+      return a(name ?? ('f_' + ((word >>> 1) & 0x3ff).toString(16)), {
+        FRT: RT,                // FRT / FD   — bits 21-25
+        FRA: RA,                // FRA        — bits 16-20
+        FRB: RB,                // FRB        — bits 11-15
+        FRC: (word >>> 6) & 31, // FRC        — bits 10-6
+        CRFD: (word >>> 23) & 7, // CRFD      — bits 23-25 (fcmpu/fcmpo only)
+        XO: (word >>> 1) & 0x3ff,
+        Rc,
+        single: FP_SINGLE.has(name),
+      });
     }
     default: return a('op' + op, { op });
   }

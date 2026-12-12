@@ -294,3 +294,102 @@ test('unimplemented exports still trap loudly with module!name and ordinal', () 
   setArgs(memory, 0n);
   assert.throws(() => host.call('xboxkrnl', 0x00bf), (e) => /unimplemented export/.test(e.message));
 });
+
+test('RtlCreateHeap/RtlAllocateHeap hand out real guest memory', () => {
+  const { memory, host } = makeHost();
+  // RtlCreateHeap(flags=0, max=0x10000, initial=0, reserved=0, reserved_size=0, commit=0)
+  setArgs(memory, 0n, 0x10000n, 0n, 0n, 0n, 0n);
+  const heap = host.call('xboxkrnl', 0x03fa);
+  assert.notEqual(heap, 0n, 'RtlCreateHeap returns a handle');
+  assert.ok(heap >= 0x00100000n && heap < 0x00f00000n, 'handle lives in the managed guest heap');
+  // RtlAllocateHeap(heap, flags=0, size=64)
+  setArgs(memory, heap, 0n, 64n);
+  const block = host.call('xboxkrnl', 0x03fc);
+  assert.notEqual(block, 0n, 'RtlAllocateHeap returns a block');
+  assert.ok(block >= 0x00100000n && block < 0x00f00000n, 'block lives in the managed guest heap');
+  assert.notEqual(block, heap, 'block and header are distinct');
+  // the guest can use it as ordinary memory
+  bytes(memory)[Number(block)] = 0x5a;
+  bytes(memory)[Number(block) + 63] = 0xa5;
+  assert.equal(bytes(memory)[Number(block)], 0x5a);
+  // RtlSizeHeap reports the committed size
+  setArgs(memory, heap);
+  assert.equal(host.call('xboxkrnl', 0x0401), 64n);
+  // RtlFreeHeap(heap, flags, block) → TRUE
+  setArgs(memory, heap, 0n, block);
+  assert.equal(host.call('xboxkrnl', 0x03ff), 1n);
+  setArgs(memory, heap);
+  assert.equal(host.call('xboxkrnl', 0x0401), 0n, 'size drops back to zero');
+  // freeing it twice fails
+  setArgs(memory, heap, 0n, block);
+  assert.equal(host.call('xboxkrnl', 0x03ff), 0n);
+  // RtlDestroyHeap(heap) → NULL, and the handle stops working
+  setArgs(memory, heap);
+  assert.equal(host.call('xboxkrnl', 0x03fb), 0n);
+  setArgs(memory, heap, 0n, 64n);
+  assert.equal(host.call('xboxkrnl', 0x03fc), 0n, 'destroyed heap allocates nothing');
+});
+
+test('RtlAllocateHeap zeroes the block when HEAP_ZERO_MEMORY is set', () => {
+  const { memory, host } = makeHost();
+  setArgs(memory, 0n, 0n, 0n, 0n, 0n, 0n);
+  const heap = host.call('xboxkrnl', 0x03fa);
+  // dirty the arena first so a missing zeroing would be visible
+  bytes(memory).fill(0xff, 0x00100000, 0x00110000);
+  setArgs(memory, heap, 0x00000008n /* HEAP_ZERO_MEMORY */, 32n);
+  const block = host.call('xboxkrnl', 0x03fc);
+  assert.ok(bytes(memory).subarray(Number(block), Number(block) + 32).every((b) => b === 0), 'block is zeroed');
+  // without the flag the stale contents survive
+  setArgs(memory, heap, 0n, 32n);
+  const block2 = host.call('xboxkrnl', 0x03fc);
+  assert.ok(bytes(memory).subarray(Number(block2), Number(block2) + 32).some((b) => b !== 0), 'not zeroed');
+});
+
+test('RtlReAllocateHeap keeps the old contents and can shrink', () => {
+  const { memory, host } = makeHost();
+  setArgs(memory, 0n, 0n, 0n, 0n, 0n, 0n);
+  const heap = host.call('xboxkrnl', 0x03fa);
+  setArgs(memory, heap, 0n, 16n);
+  const block = host.call('xboxkrnl', 0x03fc);
+  bytes(memory).set([1, 2, 3, 4], Number(block));
+  // grow to 64 bytes: the first 16 bytes survive
+  setArgs(memory, heap, 0n, block, 64n);
+  const grown = host.call('xboxkrnl', 0x03fe);
+  assert.notEqual(grown, 0n);
+  assert.deepEqual([...bytes(memory).subarray(Number(grown), Number(grown) + 4)], [1, 2, 3, 4], 'contents copied');
+  // shrink to 4 bytes
+  setArgs(memory, heap, 0n, grown, 4n);
+  const shrunk = host.call('xboxkrnl', 0x03fe);
+  assert.notEqual(shrunk, 0n);
+  assert.deepEqual([...bytes(memory).subarray(Number(shrunk), Number(shrunk) + 4)], [1, 2, 3, 4]);
+  // realloc to zero frees the block and returns NULL
+  setArgs(memory, heap, 0n, shrunk, 0n);
+  assert.equal(host.call('xboxkrnl', 0x03fe), 0n);
+  setArgs(memory, heap);
+  assert.equal(host.call('xboxkrnl', 0x0401), 0n, 'nothing is committed any more');
+});
+
+test('Rtl*Heap exports reject unknown heaps', () => {
+  const { memory, host } = makeHost();
+  setArgs(memory, 0x00900000n, 0n, 64n); // never created
+  assert.equal(host.call('xboxkrnl', 0x03fc), 0n);
+  setArgs(memory, 0x00900000n, 0n, 0x00100000n);
+  assert.equal(host.call('xboxkrnl', 0x03ff), 0n);
+  setArgs(memory, 0x00900000n);
+  assert.equal(host.call('xboxkrnl', 0x0401), 0xffffffffffffffffn);
+});
+
+test('RtlAllocateHeapSlowly and RtlFreeHeapSlowly behave like their fast twins', () => {
+  const { memory, host } = makeHost();
+  setArgs(memory, 0n, 0n, 0n, 0n, 0n, 0n);
+  const heap = host.call('xboxkrnl', 0x03fa);
+  setArgs(memory, heap, 0n, 24n);
+  const block = host.call('xboxkrnl', 0x03fd);
+  assert.notEqual(block, 0n);
+  setArgs(memory, heap);
+  assert.equal(host.call('xboxkrnl', 0x0401), 32n, '24 bytes are committed as a 32-byte block');
+  setArgs(memory, heap, 0n, block);
+  assert.equal(host.call('xboxkrnl', 0x0400), 1n);
+  setArgs(memory, heap);
+  assert.equal(host.call('xboxkrnl', 0x0401), 0n);
+});

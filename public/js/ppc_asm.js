@@ -2,7 +2,7 @@
  * ppc_asm.js — a tiny two-pass assembler for a big-endian 64-bit PowerPC
  * (Xenon "PPC64") subset, sufficient to author built-in demo programs and
  * unit-test payloads. Not a full toolchain: no relocations, no macros, no
- * floating point, no vector unit.
+ * vector unit. Scalar and A-form floating point are covered.
  *
  * Supported syntax:
  *   label:                      (own line, or "label: instr ...")
@@ -17,6 +17,10 @@
  *   .word 0xDEADBEEF            4 bytes, big-endian
  *   .dword 0x1122334455667788   8 bytes, big-endian
  *   .space 24                   reserve zeroed bytes
+ *   lfd f1, 0(r3) / stfd f1, 8(r3)     double-precision load/store
+ *   fadd f1, f2, f3 / fmul f1, f2, f3   A-form float arithmetic
+ *   fmadd f1, f2, f3, f4 / fsel f1, f2, f3, f4
+ *   fcmpu crf, f1, f2 / frsp f1, f2     float compare / round to single
  *   # comment     (also // and ;)
  *
  * Assembled bytes are exactly what a big-endian Xenon would fetch.
@@ -103,9 +107,46 @@ function buildEncoders() {
   // FP loads/stores, D-form (fpr = {fp:n} sentinel — see resolveInstructionOperands).
   enc.lfd = ([frt, ra, d]) => (50 << 26) | (frt.fp << 21) | (ra << 16) | (d & 0xffff);
   enc.stfd = ([frs, ra, d]) => (54 << 26) | (frs.fp << 21) | (ra << 16) | (d & 0xffff);
+  enc.lfs = ([frt, ra, d]) => (48 << 26) | (frt.fp << 21) | (ra << 16) | (d & 0xffff);
+  enc.stfs = ([frs, ra, d]) => (52 << 26) | (frs.fp << 21) | (ra << 16) | (d & 0xffff);
+  // FP A-form: FRT 21-25, FRA 20-16, FRB 15-11, FRC 10-6, XO 5-1.
+  // Operand order follows the IBM AIX assembler syntax:
+  //   fadd fd,fa,fb      FRT <- FRA op FRB   (FRC reserved)
+  //   fmul fd,fa,fc      FRT <- FRA * FRC   (FRB reserved)
+  //   fmadd fd,fa,fc,fb  FRT <- (FRA * FRC) +/- FRB
+  const fpAB = (op, xo) => ([frt, fra, frb]) =>
+    (op << 26) | (frt.fp << 21) | (fra.fp << 16) | (frb.fp << 11) | (xo << 1);
+  const fpAC = (op, xo) => ([frt, fra, frc]) =>
+    (op << 26) | (frt.fp << 21) | (fra.fp << 16) | (frc.fp << 6) | (xo << 1);
+  const fpACB = (op, xo) => ([frt, fra, frc, frb]) =>
+    (op << 26) | (frt.fp << 21) | (fra.fp << 16) | (frb.fp << 11) | (frc.fp << 6) | (xo << 1);
+  enc.fadd = fpAB(63, 21); enc.fadds = fpAB(59, 21);
+  enc.fsub = fpAB(63, 20); enc.fsubs = fpAB(59, 20);
+  enc.fdiv = fpAB(63, 18); enc.fdivs = fpAB(59, 18);
+  enc.fmul = fpAC(63, 25); enc.fmuls = fpAC(59, 25);
+  enc.fmadd = fpACB(63, 29); enc.fmadds = fpACB(59, 29);
+  enc.fmsub = fpACB(63, 28); enc.fmsubs = fpACB(59, 28);
+  enc.fnmadd = fpACB(63, 31); enc.fnmadds = fpACB(59, 31);
+  enc.fnmsub = fpACB(63, 30); enc.fnmsubs = fpACB(59, 30);
+  enc.fsel = fpACB(63, 23);
+  // FP X-form: FRT 21-25, FRB 11-15 (source), XO 10-1.
+  const fpX = (xo) => ([frt, frb]) =>
+    (63 << 26) | (frt.fp << 21) | (frb.fp << 11) | (xo << 1);
+  enc.fmr = fpX(72); enc.fneg = fpX(40); enc.fabs = fpX(264); enc.fnabs = fpX(136);
+  enc.frsp = fpX(12); enc.fsqrt = fpX(22);
+  // FP compare: CRFD 23-25, FRA 16-20, FRB 11-15.
+  const fpCmp = (xo) => ([crfd, fra, frb]) =>
+    (63 << 26) | ((crfd & 7) << 23) | (fra.fp << 16) | (frb.fp << 11) | (xo << 1);
+  enc.fcmpu = fpCmp(0); enc.fcmpo = fpCmp(32);
   // Compares. cr field defaults to 0.
-  enc.cmpw = ([ra, rb, crf = 0]) => (31 << 26) | ((crf << 2) << 21) | (ra << 16) | (rb << 11);
-  enc.cmplw = ([ra, rb, crf = 0]) => (31 << 26) | ((crf << 2) << 21) | (ra << 16) | (rb << 11) | (32 << 1);
+  // X-form compares (opcode 31): CRFD 23-25, L 21, RA 16-20, RB 11-15, XO 1-10.
+  // XO 0 = cmp, XO 32 = cmpl; L 0 = 32-bit compare, L 1 = 64-bit compare.
+  const cmpReg = (xo, l) => ([ra, rb, crf = 0]) =>
+    (31 << 26) | ((crf & 7) << 23) | (l << 21) | (ra << 16) | (rb << 11) | (xo << 1);
+  enc.cmpw = ([ra, rb, crf = 0]) => cmpReg(0, 0)([ra, rb, crf]);
+  enc.cmplw = ([ra, rb, crf = 0]) => cmpReg(32, 0)([ra, rb, crf]);
+  enc.cmpd = ([ra, rb, crf = 0]) => cmpReg(0, 1)([ra, rb, crf]);
+  enc.cmpld = ([ra, rb, crf = 0]) => cmpReg(32, 1)([ra, rb, crf]);
   enc.cmpi = ([ra, simm, crf = 0]) => (11 << 26) | ((crf << 2) << 21) | (ra << 16) | (simm & 0xffff);
   enc.cmpwi = ([ra, simm, crf = 0]) => enc.cmpi([ra, simm, crf]);
   enc.cmplwi = ([ra, uimm, crf = 0]) => (10 << 26) | ((crf << 2) << 21) | (ra << 16) | (uimm & 0xffff);

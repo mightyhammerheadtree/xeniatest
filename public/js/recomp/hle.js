@@ -337,16 +337,16 @@
     return {
       base, end, PAGE, LARGE_PAGE,
       /** Allocate `size` bytes rounded to page granularity at 64 KB (or requested) alignment. Returns 0 on failure. */
-      alloc(size, { largePages = false, fixedBase = 0, commit = true, protect = 0x04 /* X_PAGE_READWRITE */ } = {}) {
+      alloc(size, { largePages = false, fixedBase = 0, commit = true, protect = 0x04 /* X_PAGE_READWRITE */, alignment = 0x10000, granularity = 0 } = {}) {
         // xenia: specified bases use the heap's (4K) page size; LARGE_PAGES only applies to unspecified bases
         const pageSize = fixedBase ? PAGE : (largePages ? LARGE_PAGE : PAGE);
         let adj = size >>> 0;
         if ((size | 0) < 0) adj = (-size | 0) >>> 0; // games sometimes pass negative sizes (xenia handles this)
-        const need = alignUp(adj, pageSize);
+        const need = alignUp(adj, granularity || pageSize);
         if (need === 0) return { address: 0, size: 0 };
-        const alignment = fixedBase ? 1 : 0x10000; // xenia aligns unspecified bases to 64 KB
+        const align = fixedBase ? 1 : alignment; // xenia aligns unspecified bases to 64 KB
         const at = fixedBase ? (fixedBase & ~(pageSize - 1)) : 0;
-        const address = takeFree(need, alignment, at);
+        const address = takeFree(need, align, at);
         if (!address) return { address: 0, size: 0 };
         const rec = { size: need, committed: commit, protect, protectWasSetExplicitly: false };
         allocs.set(address, rec);
@@ -382,6 +382,7 @@
   function createHleHost({ onConsoleByte, onLog } = {}) {
     let memory = null;
     let guestHeap = null;
+    const heaps = new Map(); // Rtl*Heap handle → { flags, maxSize, committed, allocs }
     const log = typeof onLog === 'function' ? onLog : () => {};
     const emitByte = typeof onConsoleByte === 'function'
       ? onConsoleByte
@@ -398,6 +399,50 @@
     function ctxNow() {
       if (!memory) throw new HleError('HLE host called before attachMemory()');
       return makeCtx(memory);
+    }
+
+    // ---- Rtl*Heap -------------------------------------------------------
+    // A heap handle is the address of a small header block inside the guest
+    // arena. The blocks handed out come from the same managed heap that
+    // backs NtAllocateVirtualMemory, so the guest sees ordinary memory and
+    // the addresses are stable across calls.
+    const HEAP_MAGIC = 0x524c4830; // 'RLH0'
+    const HEAP_HEADER_SIZE = 0x40;
+    const HEAP_ZERO_MEMORY = 0x00000008;
+
+    function heapLookup(addr) {
+      return heaps.get(Number(addr & 0xffffffffn) >>> 0) ?? null;
+    }
+    /** Carve `size` bytes for a heap block (16-byte granularity/alignment). */
+    function heapBlock(size) {
+      return guestHeap.alloc(size, { alignment: 16, granularity: 16, protect: 0x04 });
+    }
+    function heapPublish(ctx, st) {
+      ctx.writeU64BE(st.handle + 0x10, st.committed);
+      ctx.writeU32BE(st.handle + 0x18, st.allocs.size);
+    }
+    function heapAllocate(ctx, st, flags, size) {
+      if (size > 0xffffffffn) {
+        log('RtlAllocateHeap: size above 4 GiB is not supported — returning NULL');
+        return 0n;
+      }
+      const want = Number(size);
+      if (want === 0) return 0n;
+      const blk = heapBlock(want);
+      if (!blk.address) return 0n;
+      if ((flags & HEAP_ZERO_MEMORY) || (st.flags & HEAP_ZERO_MEMORY)) ctx.fill(blk.address, 0, blk.size);
+      st.allocs.set(blk.address, { size: want, blockSize: blk.size });
+      st.committed += blk.size;
+      heapPublish(ctx, st);
+      return BigInt(blk.address);
+    }
+    function heapRelease(st, addr) {
+      const rec = st.allocs.get(addr >>> 0);
+      if (!rec) return false;
+      st.allocs.delete(addr >>> 0);
+      st.committed -= rec.blockSize;
+      guestHeap.free(addr >>> 0);
+      return true;
     }
 
     const IMPLS = {
@@ -522,6 +567,110 @@
           containing.rec.protect = protect >>> 0;
           if (oldProtectPtr !== 0n) ctx.writeU32BE(oldProtectPtr, prev);
           return BigInt(X_STATUS_SUCCESS);
+        }],
+        // ---- Rtl*Heap (xboxkrnl 0x3FA-0x401) -----------------------------
+        [0x000003fa, (ctx) => { // RtlCreateHeap(flags, max_size, initial_size, reserved, reserved_size, commit_routine)
+          const flags = Number(ctx.arg(0) & 0xffffffffn);
+          const maxSize = ctx.arg(1) & 0xffffffffffffffffn;
+          const initialSize = ctx.arg(2) & 0xffffffffffffffffn;
+          const reserved = ctx.arg(3);
+          const reservedSize = ctx.arg(4);
+          const commitRoutine = ctx.arg(5);
+          if (reserved !== 0n || reservedSize !== 0n) {
+            log('RtlCreateHeap: reserved heaps are not supported — returning NULL');
+            return 0n;
+          }
+          if (commitRoutine !== 0n) {
+            log('RtlCreateHeap: a commit routine is not supported — returning NULL');
+            return 0n;
+          }
+          if (!guestHeap) throw new HleError('HLE host: guest heap not initialised');
+          const hdr = heapBlock(HEAP_HEADER_SIZE);
+          if (!hdr.address) return 0n;
+          ctx.fill(hdr.address, 0, HEAP_HEADER_SIZE);
+          ctx.writeU32BE(hdr.address + 0x00, flags);
+          ctx.writeU32BE(hdr.address + 0x04, HEAP_MAGIC);
+          ctx.writeU64BE(hdr.address + 0x08, maxSize);
+          ctx.writeU64BE(hdr.address + 0x10, 0n);
+          ctx.writeU32BE(hdr.address + 0x18, 0);
+          ctx.writeU64BE(hdr.address + 0x20, initialSize);
+          heaps.set(hdr.address, {
+            handle: hdr.address, flags, maxSize, initialSize, committed: 0, allocs: new Map(),
+          });
+          return BigInt(hdr.address);
+        }],
+        [0x000003fb, (ctx) => { // RtlDestroyHeap(heap)
+          const st = heapLookup(ctx.arg(0));
+          if (!st) {
+            log('RtlDestroyHeap: unknown heap handle');
+            return 0n;
+          }
+          for (const addr of [...st.allocs.keys()]) heapRelease(st, addr);
+          guestHeap.free(st.handle);
+          heaps.delete(st.handle);
+          return 0n; // NULL on success
+        }],
+        [0x000003fc, (ctx) => { // RtlAllocateHeap(heap, flags, size)
+          const st = heapLookup(ctx.arg(0));
+          if (!st) return 0n;
+          return heapAllocate(ctx, st, Number(ctx.arg(1) & 0xffffffffn), ctx.arg(2));
+        }],
+        [0x000003fd, (ctx) => { // RtlAllocateHeapSlowly(heap, flags, size) — same semantics, no lock contention in a single-threaded host
+          const st = heapLookup(ctx.arg(0));
+          if (!st) return 0n;
+          return heapAllocate(ctx, st, Number(ctx.arg(1) & 0xffffffffn), ctx.arg(2));
+        }],
+        [0x000003fe, (ctx) => { // RtlReAllocateHeap(heap, flags, memory, new_size)
+          const st = heapLookup(ctx.arg(0));
+          if (!st) return 0n;
+          const flags = Number(ctx.arg(1) & 0xffffffffn);
+          const memory = ctx.arg(2);
+          const newSize = ctx.arg(3);
+          if (memory === 0n) return heapAllocate(ctx, st, flags, newSize);
+          const old = Number(memory & 0xffffffffn);
+          const rec = st.allocs.get(old);
+          if (!rec) return 0n;
+          if (newSize > 0xffffffffn) {
+            log('RtlReAllocateHeap: size above 4 GiB is not supported — returning NULL');
+            return 0n;
+          }
+          const want = Number(newSize);
+          if (want === 0) {
+            heapRelease(st, old);
+            heapPublish(ctx, st);
+            return 0n;
+          }
+          const blk = heapBlock(want);
+          if (!blk.address) return 0n;
+          const copy = Math.min(rec.size, want);
+          for (let i = 0; i < copy; i++) ctx.writeU8(blk.address + i, ctx.readU8(memory + BigInt(i)));
+          if (flags & HEAP_ZERO_MEMORY && want > rec.size) ctx.fill(blk.address + copy, 0, want - rec.size);
+          heapRelease(st, old);
+          st.allocs.set(blk.address, { size: want, blockSize: blk.size });
+          st.committed += blk.size;
+          heapPublish(ctx, st);
+          return BigInt(blk.address);
+        }],
+        [0x000003ff, (ctx) => { // RtlFreeHeap(heap, flags, memory)
+          const st = heapLookup(ctx.arg(0));
+          if (!st) return 0n;
+          const addr = Number(ctx.arg(2) & 0xffffffffn);
+          if (!heapRelease(st, addr)) return 0n;
+          heapPublish(ctx, st);
+          return 1n; // TRUE
+        }],
+        [0x00000400, (ctx) => { // RtlFreeHeapSlowly(heap, flags, memory)
+          const st = heapLookup(ctx.arg(0));
+          if (!st) return 0n;
+          const addr = Number(ctx.arg(2) & 0xffffffffn);
+          if (!heapRelease(st, addr)) return 0n;
+          heapPublish(ctx, st);
+          return 1n; // TRUE
+        }],
+        [0x00000401, (ctx) => { // RtlSizeHeap(heap) — bytes currently committed to the heap
+          const st = heapLookup(ctx.arg(0));
+          if (!st) return 0xffffffffffffffffn; // (SIZE_T)-1
+          return st.committed;
         }],
         [0x00000125, (ctx) => { // RtlEnterCriticalSection — single-threaded host semantics
           const a = ctx.mask(ctx.arg(0));
