@@ -41,13 +41,18 @@ Nothing about them is uploaded; everything happens client-side.
    `{ addr, type, ordinal, moduleId, moduleName, name }` for every import
    thunk (`type == 1`). Variable imports (`type == 0`) are poked with the
    unresolved-import sentinel, matching xenia.
-2. At recompile time (`recompiler.js`), every direct `bl`/`b`/`bctrl` to a
+2. At recompile time (`recompiler.js`), every direct `bl`/`b` to a
    known thunk address is compiled to:
    - a call to `store_ctx`, which snapshots **r0..r31** into the scratch
      area at `0x00F11000` as 32 × u64 **big-endian** (plus the exit door
      semantics of xenia's context save), then
    - a call to the imported `xenorecomp.icall` import with the target
      address.
+
+   An *indirect* branch (`bctr`/`bctrl`, whose target is only known at run
+   time) reaches the same import: it resolves the target address through
+   `icall`, which looks the thunk up at run time and traps loudly when the
+   address is not an import.
 3. The host (`public/js/recomp/hle.js`) reads the snapshot, resolves
    `moduleId!ordinal` against xenia's tables, and dispatches to the
    implementation. Return value is delivered in **r3** (the wasm module
