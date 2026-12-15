@@ -10,6 +10,7 @@ const TYPE_I32 = 0x7f, TYPE_I64 = 0x7e, TYPE_F32 = 0x7d, TYPE_F64 = 0x7c;
 export const Const = {
   i32: (v) => [TYPE_I32, 0x41, ...sleb(BigInt(v))],
   i64: (v) => [TYPE_I64, 0x42, ...sleb(BigInt(v))],
+  f32: (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setFloat32(0, v, true); return [TYPE_F32, 0x43, ...b]; },
   f64: (v) => { const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, v, true); return [TYPE_F64, 0x44, ...b]; },
 };
 
@@ -184,6 +185,7 @@ export const Ops = {
   i32_const: (v) => { let x = BigInt(v) & 0xffffffffn; if (x >= 0x80000000n) x -= 0x100000000n; return [0x41, ...sleb(x)]; },
   i64_const: (v) => { let x = BigInt(v) & 0xffffffffffffffffn; if (x >= 0x8000000000000000n) x -= 0x10000000000000000n; return [0x42, ...sleb(x)]; },
   f64_const: (v) => Const.f64(v).slice(1),
+  f32_const: (v) => Const.f32(v).slice(1),
   drop: 0x1a, select: 0x1b,
   i32_eq: 0x46, i32_ne: 0x47, i32_lt_s: 0x48, i32_gt_s: 0x4a, i32_le_s: 0x4c, i32_ge_s: 0x4e,
   i32_lt_u: 0x49, i32_gt_u: 0x4b, i32_le_u: 0x4d, i32_ge_u: 0x4f,

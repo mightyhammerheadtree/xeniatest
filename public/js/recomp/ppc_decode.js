@@ -10,13 +10,7 @@
 const X31 = [
   [0x54000000, 0xfc0007fe, 'rlwinm'],
   [0x5c000000, 0xfc0007fe, 'rlwnm'],
-  [0x78000000, 0xfc00007e, 'rldicl'],
-  [0x78000004, 0xfc00007e, 'rldicr'],
-  [0x78000008, 0xfc00007e, 'rldic'],
-  [0x7800000c, 0xfc00007e, 'rldimi'],
-  [0x78000010, 0xfc00007e, 'rldcl'],
-  [0x78000012, 0xfc00007e, 'rldcr'],
-  [0x7c000000, 0xfc000bfe, 'cmp'],
+  [0x7c000000, 0xfc0007fe, 'cmp'],
   [0x7c0004ac, 0xffffffff, 'sync'],
   [0x7c2004ac, 0xffffffff, 'lwsync'],
   [0x7c0006ac, 0xffffffff, 'eieio'],
@@ -25,6 +19,10 @@ const X31 = [
   [0x7c000012, 0xfc0007fe, 'mulhd'],
   [0x7c000016, 0xfc0007fe, 'mulhwu'],
   [0x7c000028, 0xfc0007fe, 'lwarx'],
+  // stwcx.: XO 150 with Rc=1 — the conditional store that completes a
+  // load-and-reserve pair. Its mask covers bit 0 (Rc), which every other
+  // X-form entry leaves out, so it cannot collide with them.
+  [0x7c00012d, 0xfc0007ff, 'stwcx.'],
   [0x7c00002a, 0xfc0007fe, 'ldx'],
   [0x7c00002e, 0xfc0007fe, 'lwzx'],
   [0x7c000030, 0xfc0007fe, 'slw'],
@@ -148,17 +146,39 @@ const ext = (v, bits) => {
   return (v ^ m) - m;
 };
 
+/**
+ * Name a generic `bc` (primary opcode 16) from its BO/BI fields.
+ *
+ * The BO field follows the IBM AIX Assembler Language Reference and the
+ * PowerPC ISA:
+ *
+ *   BO[4]  1 = the CR condition is not tested
+ *   BO[3]  when the CR condition is tested: branch if the bit is 1 (0 = if 0)
+ *   BO[2]  1 = the CTR is neither decremented nor tested
+ *   BO[1]  when the CTR is tested: branch if it is 0 (0 = if it is not 0)
+ *   BO[0]  1 = the CTR is not decremented
+ *
+ * The extended mnemonics only exist for a narrow set of encodings:
+ * blt/bgt/beq/bso and bge/ble/bne/bns name the four CR0 condition bits,
+ * bdnz/bdz name the two BO values that test the CTR alone, and `b` names an
+ * unconditional branch. Everything else — a non-zero CR field, a combined
+ * CR+CTR test, or a CTR test without a decrement — keeps the generic `bc`
+ * name so that the lifter applies the canonical rules.
+ */
 function condName(BO, BI) {
-  const l = BI & 3;
-  const always = (BO & 0x10) !== 0;
-  const expectTrue = (BO & 0x08) !== 0;
-  if (always) {
-    if ((BO & 0x04) !== 0) return 'b';
-    return (BO & 0x02) !== 0 ? 'bdz' : 'bdnz';
+  const crField = BI >> 2;   // CR field 0..7
+  const crBit = BI & 3;      // 0 = LT, 1 = GT, 2 = EQ, 3 = SO
+  if (BO & 0x10) {           // BO[4]: the CR condition is not tested
+    if (BO & 0x04) return 'b';   // BO[2]: the CTR is not tested either
+    if (BO & 0x01) return 'bc';  // BO[0]: no decrement — not the bdnz/bdz alias
+    return (BO & 0x02) ? 'bdz' : 'bdnz';
   }
-  const nm = ['lt', 'gt', 'eq', 'so'][l];
-  if (expectTrue) return nm === 'eq' ? 'beq' : nm === 'lt' ? 'blt' : nm === 'gt' ? 'bgt' : 'bso';
-  return nm === 'eq' ? 'bne' : nm === 'lt' ? 'bge' : nm === 'gt' ? 'ble' : 'bns';
+  if ((BO & 0x04) && crField === 0) {
+    return (BO & 0x08)
+      ? ['blt', 'bgt', 'beq', 'bso'][crBit]
+      : ['bge', 'ble', 'bne', 'bns'][crBit];
+  }
+  return 'bc';
 }
 
 function dsOffset(word) {
@@ -201,7 +221,11 @@ export function decodeInstruction(word, address) {
       const BO = (word >>> 21) & 31, BI = (word >>> 16) & 31;
       const BD = ext((word >>> 2) & 0x3fff, 14) << 2;
       const AA = (word >>> 1) & 1, LK = word & 1;
-      return a(condName(BO, BI), { BO, BI, BD, AA, LK, isBranch: true,
+      // `bc 20,0,target,lk` is the branch-and-link form of an unconditional
+      // branch — it behaves exactly like `bl`.
+      const unconditional = (BO & 0x10) && (BO & 0x04);
+      const nm = (LK && unconditional) ? 'bl' : condName(BO, BI);
+      return a(nm, { BO, BI, BD, AA, LK, isBranch: true, isCall: !!LK,
         branchTarget: (AA ? BD : address + BD) >>> 0 });
     }
     case 17: return a('sc', { LEV: (word >>> 5) & 0x7f, ends: true });
@@ -218,7 +242,16 @@ export function decodeInstruction(word, address) {
       if (XO === 18) return a('rfid', { BO, BI, XO, LK, ends: true });
       if (XO === 150) return a('isync', { BO, BI, XO, LK });
       if (XO === 16 || XO === 528) {
-        return a(XO === 16 ? (LK ? 'blrl' : 'blr') : (LK ? 'bctrl' : 'bctr'), { BO, BI, XO, LK, isBranch: true, isIndirect: true });
+        // BO=20 (0b10100) is the unconditional form (blr/bctr); any other
+        // BO makes the branch conditional (bclr/bcctr).
+        // XO=16 branches to the link register (blr/bclr/blrl), XO=528 to
+        // the count register (bctr/bcctr/bctrl) — the "l" in bctrl/blrl
+        // is the link, not the register.
+        const unconditional = (BO & 0x10) && (BO & 0x04);
+        let name;
+        if (XO === 16) name = LK ? 'blrl' : (unconditional ? 'blr' : 'bclr');
+        else name = LK ? 'bctrl' : (unconditional ? 'bctr' : 'bcctr');
+        return a(name, { BO, BI, XO, LK, isBranch: true, isIndirect: true });
       }
       return a('xl_' + XO.toString(16), { BO, BI, XO, LK });
     }
@@ -229,11 +262,20 @@ export function decodeInstruction(word, address) {
     case 21: { // rlwinm (+ slwi/srwi aliases)
       const SH = (word >>> 11) & 31, MB = (word >>> 6) & 31, ME = (word >>> 1) & 31;
       let name = 'rlwinm';
+      // The IBM AIX extended mnemonics:
+      //   slwi RA,RS,n = rlwinm RA,RS,n,0,31-n
+      //   srwi RA,RS,n = rlwinm RA,RS,32-n,n,31
       if (MB === 0 && ME === (31 - SH)) name = 'slwi';
-      else if (MB === SH && ME === 31) name = 'srwi';
+      else if (ME === 31 && MB === (32 - SH)) name = 'srwi';
       return a(name, { RT, RA, RS: RT, SH, MB, ME, Rc });
     }
-    case 22: return a('rlwnm', { RT, RA, RB, MB: (word >>> 6) & 31, ME: (word >>> 1) & 31, Rc });
+    case 23: { // rlwnm
+      // The M-form layout: RS at bits 6-10, rA at 11-15, rB at 16-20,
+      // MB at 21-25, ME at 26-30 (IBM AIX bit table, most significant bit
+      // first). Opcode 22 is unused; rlwnm is opcode 23.
+      const MB = (word >>> 6) & 31, ME = (word >>> 1) & 31;
+      return a('rlwnm', { RT, RA, RB, RS: RT, MB, ME, Rc });
+    }
     case 24: return a('ori', { RT, RA, UIMM });
     case 25: return a('oris', { RT, RA, UIMM });
     case 26: return a('xori', { RT, RA, UIMM });
@@ -241,15 +283,37 @@ export function decodeInstruction(word, address) {
     case 28: return a('andi.', { RT, RA, UIMM });
     case 29: return a('andis.', { RT, RA, UIMM });
     case 30: { // MD / MDS forms: rldicl, rldicr, rldic, rldimi, rldcl, rldcr
-      const MD_MAP = new Map([
-        [0x78000000, 'rldicl'], [0x78000004, 'rldicr'], [0x78000008, 'rldic'],
-        [0x7800000c, 'rldimi'], [0x78000010, 'rldcl'], [0x78000012, 'rldcr'],
-      ]);
-      const name = MD_MAP.get((word & 0x7c00001e) >>> 0) ?? ('rld_' + ((word >>> 1) & 0x1f).toString(16));
-      // SH is 6 bits: SH[5] at bit 1 (MD-form only), SH[4:0] at bits 11..15.
-      const SH = (((word >>> 1) & 1) << 5) | ((word >>> 11) & 31);
-      const MB = (((word >>> 5) & 1) << 5) | ((word >>> 6) & 31);
-      return a(name, { RT, RA, RS: RT, RB, SH, MB, Rc });
+      // The two forms share the opcode but not the layout:
+      //   MD-form  (immediate shift)  XO = bits 2-4, bit 1 carries SH[5]
+      //   MDS-form (register shift)   XO = bits 1-4, bit 1 carries XO[0]
+      // The XO ranges do not overlap (MD: 0-3, MDS: 8-9), so bits 2-4 tell
+      // the forms apart. Bit 1 must stay out of the MD-form's opcode —
+      // masking it in (as an X-form mask would) makes every rotate with
+      // SH >= 32 decode as the wrong instruction.
+      const md = (word >>> 2) & 7;     // MD-form XO (bits 2-4)
+      const mds = (word >>> 1) & 0xf;  // MDS-form XO (bits 1-4)
+      const MDS_FORM = md === 4;       // MDS-form XOs are 8 and 9 -> bits 2-4 = 4
+      let name;
+      if (!MDS_FORM) {
+        name = ['rldicl', 'rldicr', 'rldic', 'rldimi'][md] ?? ('rld_' + md.toString(16));
+      } else {
+        name = mds === 8 ? 'rldcl' : mds === 9 ? 'rldcr' : ('rld_' + md.toString(16));
+      }
+      // The 6-bit mask field sits at bits 5-10 in both forms: the IBM AIX
+      // bit tables put it at bits 21-26 (most-significant bit first), so the
+      // field's bit 0 lives in bit 5 and its bit 5 in bit 10. It is MB for
+      // rldicl/rldic/rldimi/rldcl and ME for rldicr/rldcr.
+      const MASK = (word >>> 5) & 0x3f;
+      const usesME = name === 'rldicr' || name === 'rldcr';
+      const fields = { RT, RA, RS: RT, MASK, Rc };
+      if (MDS_FORM) {
+        fields.RB = RB;                 // the shift amount comes from a register
+      } else {
+        // SH is 6 bits: SH[5] at bit 1, SH[4:0] at bits 11..15.
+        fields.SH = (((word >>> 1) & 1) << 5) | ((word >>> 11) & 31);
+      }
+      if (usesME) fields.ME = MASK; else fields.MB = MASK;
+      return a(name, fields);
     }
     case 31: {
       const name = matchMasked(word, X31_MASKS, X31_MAP);
@@ -262,20 +326,32 @@ export function decodeInstruction(word, address) {
       if (name === 'mfspr' || name === 'mtspr') base.SPR = sprOf(word);
       return a(name ?? ('x31_' + ((word >>> 1) & 0x3ff).toString(16)), base);
     }
+    // D-form load/store opcodes (IBM AIX Assembler Language Reference,
+    // Appendix F). The 'u' forms update the base register.
     case 32: return a('lwz', { RT, RA, SIMM });
     case 33: return a('lwzu', { RT, RA, SIMM });
     case 34: return a('lbz', { RT, RA, SIMM });
     case 35: return a('lbzu', { RT, RA, SIMM });
     case 36: return a('stw', { RT, RA, SIMM });
+    case 37: return a('stwu', { RT, RA, SIMM });
     case 38: return a('stb', { RT, RA, SIMM });
+    case 39: return a('stbu', { RT, RA, SIMM });
     case 40: return a('lhz', { RT, RA, SIMM });
+    case 41: return a('lhzu', { RT, RA, SIMM });
     case 42: return a('lha', { RT, RA, SIMM });
+    case 43: return a('lhau', { RT, RA, SIMM });
     case 44: return a('sth', { RT, RA, SIMM });
-    case 46: return a('sthu', { RT, RA, SIMM });
+    case 45: return a('sthu', { RT, RA, SIMM });
+    case 46: return a('lmw', { RT, RA, SIMM });
+    case 47: return a('stmw', { RT, RA, SIMM });
     case 48: return a('lfs', { RT, RA, SIMM });
+    case 49: return a('lfsu', { RT, RA, SIMM });
     case 50: return a('lfd', { RT, RA, SIMM });
+    case 51: return a('lfdu', { RT, RA, SIMM });
     case 52: return a('stfs', { RT, RA, SIMM });
+    case 53: return a('stfsu', { RT, RA, SIMM });
     case 54: return a('stfd', { RT, RA, SIMM });
+    case 55: return a('stfdu', { RT, RA, SIMM });
     case 58: {
       const XO = word & 3;
       if (XO === 2) return a('lwa', { RT, RA, SIMM: dsOffset(word) });
@@ -310,5 +386,8 @@ export function decodeInstruction(word, address) {
   }
 }
 
-export const TERMINATORS = new Set(['b', 'blr', 'blrl', 'bclr', 'rfi', 'rfid', 'sc']);
-export const BRANCH_OPS = new Set(['b', 'bl', 'beq', 'bne', 'blt', 'bgt', 'bge', 'ble', 'bso', 'bns', 'bdz', 'bdnz', 'bc', 'blr', 'bctr']);
+export const TERMINATORS = new Set(['b', 'blr', 'blrl', 'bclr', 'bctr', 'bcctr', 'bctrl', 'rfi', 'rfid', 'sc']);
+export const BRANCH_OPS = new Set([
+  'b', 'bl', 'bc', 'beq', 'bne', 'blt', 'bgt', 'bge', 'ble', 'bso', 'bns', 'bdz', 'bdnz',
+  'blr', 'blrl', 'bclr', 'bctr', 'bctrl', 'bcctr',
+]);

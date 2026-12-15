@@ -51,6 +51,7 @@ const G = {
   XER: 65,         // i32
   LR: 66,          // i64
   CTR: 67,         // i64
+  RESERV: 68,      // i32 — address reserved by lwarx (0xffffffff = none)
 };
 const L_BLK = 0, L_T64 = 1, L_T64B = 2, L_T32 = 3, L_T32B = 4;
 
@@ -170,12 +171,33 @@ function isBranchTargetCandidate(insn) {
   return insn.isBranch && insn.branchTarget != null;
 }
 
-/** Does control continue at addr+4? (b is a hard stop; bl/bc* fall through.) */
+/**
+ * Does control continue at addr+4? (b is a hard stop; bl/bc* fall through.)
+ *
+ * The register-indirect branches (blr/bclr/blrl/bctr/bctrl) are only
+ * unconditional when their BO field forces both the CR and the CTR
+ * conditions to true (BO[4]=1 means "the CR is not tested", BO[2]=1 means
+ * "the CTR is neither decremented nor tested"). A conditional bclr/bctr
+ * therefore continues at addr+4 when its condition is false.
+ */
 function branchFallsThrough(insn) {
   const n = insn.name;
-  if (n === 'b' || n === 'bctr' || n === 'blr' || n === 'blrl') return false;
+  if (n === 'b') return !!insn.LK; // a linked branch returns to addr+4
   if (n === 'bl' || n === 'bctrl') return true;
+  if (n === 'bctr' || n === 'blr' || n === 'bclr' || n === 'blrl') {
+    return branchMayNotBeTaken(insn);
+  }
   return insn.isBranch; // conditional bc*
+}
+
+/**
+ * Can a register-indirect branch fail to be taken? BO[4]=1 forces the CR
+ * condition to true and BO[2]=1 disables the CTR test, so BO=20 (the
+ * encoding of blr/bctr) always branches; every other BO may fall through.
+ */
+function branchMayNotBeTaken(insn) {
+  const bo = insn.BO ?? 20;
+  return !((bo & 0x10) && (bo & 0x04));
 }
 
 /**
@@ -264,6 +286,40 @@ function finalizeFragments(arena, entry, startsSet, vmxStubs) {
 const O = Ops;
 const B = (fn) => Array.from({ length: fn }, (_, i) => i);
 
+/**
+ * Rotate-and-mask field masks (rlwinm / rlwimi / rlwnm and the 64-bit
+ * rld* family).
+ *
+ * MB and ME are IBM bit numbers, where bit 0 is the *most significant* bit
+ * of the register: the mask has 1s from MB through ME and wraps around when
+ * MB > ME (IBM AIX Assembler Language Reference, rlwinm: "If the MB value
+ * is greater than the ME value + 1, then all of the mask bits between and
+ * including the ME value + 1 and the MB value - 1 are set to zeros. All
+ * other bits are set to ones").
+ *
+ * The mask is returned as a plain 32/64-bit value with the conventional
+ * (least-significant-bit-first) bit numbering.
+ */
+function ones(n, width) {
+  if (n >= width) return width === 32 ? 0xffffffff : 0xffffffffffffffffn;
+  return width === 32 ? ((1 << n) - 1) >>> 0 : ((1n << BigInt(n)) - 1n);
+}
+function maskField(mb, me, width) {
+  if (me < 0 || mb < 0) return width === 32 ? 0 : 0n;
+  if (BigInt(mb) <= BigInt(me)) {
+    // 1s in IBM bits mb..me -> conventional bits (width-1-me)..(width-1-mb)
+    return width === 32
+      ? ((ones(me - mb + 1, 32) << (width - 1 - me)) >>> 0)
+      : (((ones(me - mb + 1, 64) << BigInt(width - 1 - me)) & 0xffffffffffffffffn));
+  }
+  // Wrapped: 1s in IBM bits mb..width-1 and 0..me.
+  const low = ones(width - mb, width);            // conventional bits 0..width-1-mb
+  const high = width === 32                        // conventional bits width-1-me..width-1
+    ? ((ones(me + 1, 32) << (width - 1 - me)) >>> 0)
+    : ((ones(me + 1, 64) << BigInt(width - 1 - me)) & 0xffffffffffffffffn);
+  return width === 32 ? ((low | high) >>> 0) : ((low | high) & 0xffffffffffffffffn);
+}
+
 const T_VOID = 0x40;
 const T_FUNC_NONE = 0, T_I32_VOID = 1, T_I64_VOID = 2, T_I64I32_VOID = 3, T_I64_I64 = 4;
 
@@ -302,6 +358,10 @@ class Lifter {
     this.b.addGlobal(0x7f, true, O.i32_const(0)); // XER
     this.b.addGlobal(0x7e, true, O.i64_const(0n)); // LR
     this.b.addGlobal(0x7e, true, O.i64_const(0n)); // CTR
+    // Reservation register of the load-and-reserve / store-conditional
+    // pair: the masked address held by lwarx, or 0xffffffff when there is
+    // no reservation.
+    this.b.addGlobal(0x7f, true, O.i32_const(-1)); // RESERV
     this.stats = { fragments: fragments.size, insns: 0, unimpl: 0, blocks: 0, switchTables: this.switchTables?.size ?? 0, vmxStubs: 0 };
   }
 
@@ -476,18 +536,25 @@ class FragmentCompiler {
     const bi = insn.BI, bo = insn.BO;
     const out = [];
     // cond bit: t = (cr >> (31 - bi)) & 1
+    // BI selects the CR field (bits 31-4f .. 28-4f) and the condition bit
+    // inside it, so a non-zero CR field is honoured like CR0.
     out.push(...O.global_get(G.CR), ...O.i32_const(31 - bi), O.i32_shr_u, ...O.i32_const(1), O.i32_and, ...O.local_set(L_T32));
     // cond_ok
-    if (bo & 0x10) { out.push(...O.i32_const(1)); }
-    else if (bo & 0x08) { out.push(...O.local_get(L_T32)); }
-    else { out.push(...O.local_get(L_T32), ...O.i32_const(1), O.i32_xor); }
+    if (bo & 0x10) { out.push(...O.i32_const(1)); }        // BO[4]: the CR is not tested
+    else if (bo & 0x08) { out.push(...O.local_get(L_T32)); } // BO[3]: branch if the bit is 1
+    else { out.push(...O.local_get(L_T32), ...O.i32_const(1), O.i32_xor); } // BO[3]: branch if the bit is 0
     out.push(...O.local_set(L_T32B));
     // ctr_ok
     if (!(bo & 0x04)) {
-      out.push(...O.global_get(G.CTR), ...O.i64_const(1n), O.i64_sub, ...O.local_tee(L_T64), ...O.global_set(G.CTR));
-      out.push(...O.local_get(L_T64), O.i32_wrap_i64);
-      if (bo & 0x02) { out.push(O.i32_eqz); } // branch if CTR==0
-      else { out.push(O.i32_eqz, O.i32_const(1), O.i32_xor); } // branch if CTR!=0
+      // BO[2]=0: the CTR is tested. BO[0]=1 suppresses the decrement.
+      if (bo & 0x01) {
+        out.push(...O.global_get(G.CTR), O.i32_wrap_i64);
+      } else {
+        out.push(...O.global_get(G.CTR), ...O.i64_const(1n), O.i64_sub, ...O.local_tee(L_T64), ...O.global_set(G.CTR));
+        out.push(...O.local_get(L_T64), O.i32_wrap_i64);
+      }
+      if (bo & 0x02) { out.push(O.i32_eqz); } // BO[1]: branch if CTR==0
+      else { out.push(O.i32_eqz, O.i32_const(1), O.i32_xor); } // BO[1]: branch if CTR!=0
       out.push(...O.local_set(L_T32));
     } else {
       out.push(...O.i32_const(1), ...O.local_set(L_T32));
@@ -521,18 +588,23 @@ class FragmentCompiler {
     return [O.unreachable];
   }
 
+  /**
+   * Fall through to the next block of this fragment, or leave the fragment
+   * (the cut) when the next block does not exist.
+   */
+  emitFallthroughTo(nextBlockIdx, blockIdx) {
+    if (nextBlockIdx !== null) return this.setBlkAndDispatch(nextBlockIdx, blockIdx);
+    return this.emitFallthrough(blockIdx + 1);
+  }
+
   emitBlock(block, blockIdx) {
     const isLast = blockIdx === this.blocks.length - 1;
     const nextBlockIdx = isLast ? null : blockIdx + 1;
     const ops = [];
-    if (globalThis.__RECOMP_DEBUG__) {
-      for (const insn of block.insns) console.error('DBG insn', insn.name, 'RT=', insn.RT, 'RA=', insn.RA, 'SIMM=', insn.SIMM);
-    }
     this.lifter.stats.blocks++;
     for (const insn of block.insns) {
       this.lifter.stats.insns++;
       const insnOps = this.emitInsn(insn, blockIdx, nextBlockIdx);
-      if (globalThis.__RECOMP_DEBUG__) console.error('DBG ops', insn.name, JSON.stringify(insnOps));
       ops.push(...insnOps);
     }
     // If the block didn't end with a control transfer, fall through to the next fragment (cut) or stop.
@@ -615,9 +687,9 @@ Object.assign(FragmentCompiler.prototype, {
       O.local_get(L_T64), O.i64_const(BigInt(GPU_MMIO_END)), O.i64_lt_u, O.i32_and,
     ];
   },
-  emitLoad(insn, signed, size, dest) {
+  emitLoad(insn, signed, size, dest, eaOps = null) {
     const L = this.lifter;
-    const ea = (insn.RB !== undefined ? this.eaX(insn) : this.eaD(insn));
+    const ea = eaOps ?? (insn.RB !== undefined ? this.eaX(insn) : this.eaD(insn));
     const out = [...ea, ...O.local_set(L_T64)];
     // locked-prefix: update RA for -u forms AFTER ea is captured
     if (this._writebackRA(insn)) {
@@ -650,10 +722,46 @@ Object.assign(FragmentCompiler.prototype, {
   _isUpdateForm(name) {
     return name.length > 2 && name.endsWith('u') && (name.startsWith('l') || name.startsWith('st'));
   },
-  emitStore(insn, size, srcReg) {
+  /**
+   * lwarx — load a word and reserve the addressed location. The
+   * reservation is held in the RESERV global (the masked address) until a
+   * matching stwcx. stores it; a store that writes the reserved bytes
+   * drops it.
+   */
+  emitLoadReserve(insn, size, dest) {
+    const out = [...this.eaX(insn), ...O.local_set(L_T64)];
+    out.push(...O.local_get(L_T64), O.i32_wrap_i64, ...O.i32_const(GUEST_MEM_MASK), O.i32_and, ...O.global_set(G.RESERV));
+    out.push(...this.emitLoad(insn, 's32', size, dest, [O.local_get(L_T64)]));
+    return out;
+  },
+  /**
+   * stwcx. — store a word and clear the reservation. The store only
+   * happens while the reservation still covers the addressed word; CR0
+   * reports the outcome (0b0010 on success, 0b0000 on failure) and the
+   * reservation is dropped either way.
+   */
+  emitStoreConditional(insn, size, srcReg) {
+    const out = [...this.eaX(insn), ...O.local_set(L_T64)];
+    out.push(...O.global_get(G.RESERV));
+    out.push(...O.local_get(L_T64), O.i32_wrap_i64, ...O.i32_const(GUEST_MEM_MASK), O.i32_and);
+    out.push(O.i32_eq, ...O.if_(T_VOID));
+    out.push(...this.emitStore(insn, size, srcReg, [O.local_get(L_T64)]));
+    out.push(...O.i32_const(0b0010), ...this.lifter.crStoreFieldBits(0)); // CR0: EQ
+    out.push(O.else);
+    out.push(...O.i32_const(0), ...this.lifter.crStoreFieldBits(0));       // CR0: 0
+    out.push(O.end);
+    out.push(...O.i32_const(-1), ...O.global_set(G.RESERV));
+    return out;
+  },
+  emitStore(insn, size, srcReg, eaOps = null) {
     const L = this.lifter;
-    const ea = (insn.RB !== undefined ? this.eaX(insn) : this.eaD(insn));
+    const ea = eaOps ?? (insn.RB !== undefined ? this.eaX(insn) : this.eaD(insn));
     const out = [...ea, ...O.local_set(L_T64)];
+    // Writing the reserved bytes drops the reservation (PowerPC: the
+    // reservation is lost when the reserved location is stored to). This
+    // runs before the store itself so that the effective address is still
+    // live in L_T64.
+    out.push(...this.clearReservation());
     if (this._writebackRA(insn)) out.push(...O.local_get(L_T64), ...O.global_set(insn.RA));
     // value into L_T64B
     out.push(...O.global_get(srcReg), ...O.local_set(L_T64B));
@@ -679,6 +787,16 @@ Object.assign(FragmentCompiler.prototype, {
     out.push(O.end); // gpu-aperture else
     return out;
   },
+  /** Drop the reservation when the store just wrote the reserved word. */
+  clearReservation() {
+    return [
+      ...O.global_get(G.RESERV),
+      ...O.local_get(L_T64), O.i32_wrap_i64, ...O.i32_const(GUEST_MEM_MASK), O.i32_and,
+      O.i32_eq, ...O.if_(T_VOID),
+      ...O.i32_const(-1), ...O.global_set(G.RESERV),
+      O.end,
+    ];
+  },
 });
 
 // ---------- instruction handlers ----------
@@ -697,9 +815,11 @@ Object.assign(FragmentCompiler.prototype, {
       const t = insn.branchTarget & GUEST_MEM_MASK;
       const inFrag = this.blocksByAddr.has(t);
       const ops = [];
-      if (name === 'bl') ops.push(...O.i64_const(BigInt(insn.address + 4)), ...O.global_set(G.LR));
-      if (name === 'b' && inFrag) ops.push(...this.setBlkAndDispatch(this.blocksByAddr.get(t), blockIdx));
-      else if (name === 'b') ops.push(...this.tailCall(t));
+      // LK=1 links: the LR takes the address of the next instruction.
+      const isCall = !!insn.LK;
+      if (isCall) ops.push(...O.i64_const(BigInt(insn.address + 4)), ...O.global_set(G.LR));
+      if (!isCall && inFrag) ops.push(...this.setBlkAndDispatch(this.blocksByAddr.get(t), blockIdx));
+      else if (!isCall) ops.push(...this.tailCall(t));
       else {
         // bl — call the callee, then fall into the continuation fragment
         // (every bl is a fragment end; cutTo is addr+4 or null at image end).
@@ -713,9 +833,24 @@ Object.assign(FragmentCompiler.prototype, {
       return this.emitCondBranch(insn, blockIdx, nextBlockIdx);
     }
     if (name === 'blr' || name === 'bclr' || name === 'blrl') {
-      return [...this.emitBranchCommon(insn, blockIdx), ...O.local_get(L_T32), ...O.if_(T_VOID), O.return, O.end];
+      const ops = [...this.emitBranchCommon(insn, blockIdx), ...O.local_get(L_T32), ...O.if_(T_VOID)];
+      // blrl links: the LR takes the address of the next instruction. The
+      // branch itself still targets the *old* LR, which the wasm return
+      // below already implements (the direct-call model).
+      if (insn.LK) ops.push(...O.i64_const(BigInt(insn.address + 4)), ...O.global_set(G.LR));
+      ops.push(O.return, O.end);
+      // A conditional bclr/blrl that is not taken continues at the next
+      // instruction; without this the block would run off its end.
+      if (branchMayNotBeTaken(insn)) {
+        ops.push(...this.emitFallthroughTo(nextBlockIdx, blockIdx));
+      }
+      return ops;
     }
-    if (name === 'bctr' || name === 'bctrl') {
+    // Opcode 19 with XO=528 branches to the count register (bctr/bcctr);
+    // XO=16 is the link-register form (blr/bclr/blrl) handled above.
+    // bctrl is the linked variant: it jumps to the address in the CTR and
+    // stores the address of the next instruction in the LR.
+    if (name === 'bctr' || name === 'bcctr' || name === 'bctrl') {
       const ops = this.emitBranchCommon(insn, blockIdx);
       ops.push(...O.local_get(L_T32), ...O.if_(T_VOID));
       const LK = insn.LK ? 1 : 0;
@@ -738,10 +873,16 @@ Object.assign(FragmentCompiler.prototype, {
       else if (this.cutTo != null) ops.push(...this.callFragment(this.cutTo), O.return);
       else ops.push(O.return);
       ops.push(O.end);
-      // bctrl with the branch NOT taken falls through too
+      // The branch was NOT taken: execution continues at the next
+      // instruction. The `if` above is already closed, so the dispatch
+      // depth is the block's own (an open `if` would add one level).
       if (insn.LK) {
-        if (nextBlockIdx !== null) ops.push(...this.setBlkAndDispatch(nextBlockIdx, blockIdx + 1));
+        if (nextBlockIdx !== null) ops.push(...this.setBlkAndDispatch(nextBlockIdx, blockIdx));
         else if (this.cutTo != null) ops.push(...this.callFragment(this.cutTo), O.return);
+      } else if (branchMayNotBeTaken(insn)) {
+        // A conditional bctr that is not taken continues at the next
+        // instruction; without this the block would run off its end.
+        ops.push(...this.emitFallthroughTo(nextBlockIdx, blockIdx));
       }
       return ops;
     }
@@ -827,7 +968,8 @@ Object.assign(FragmentCompiler.prototype, {
     if (name === 'rlwinm') return this.emitRlwinm(insn);
     if (name === 'rlwimi') return this.emitRlwimi(insn);
     if (name === 'rlwnm') return this.emitRlwnm(insn);
-    if (name === 'rldicl' || name === 'rldicr') return this.emitRldic(insn, name);
+    if (name === 'rldicl' || name === 'rldicr' || name === 'rldic' || name === 'rldimi' ||
+        name === 'rldcl' || name === 'rldcr') return this.emitRld(insn, name);
 
     // ===== X-form arithmetic =====
     if (name === 'add') return this.emitAdd64(insn, false, false);
@@ -870,9 +1012,10 @@ Object.assign(FragmentCompiler.prototype, {
     }
 
     // ===== loads =====
-    if (name === 'lbz') return this.emitLoad(insn, 'none', 1, RT);
-    if (name === 'lhz') return this.emitLoad(insn, 'none', 2, RT);
-    if (name === 'lha') return this.emitLoad(insn, 's16', 2, RT);
+    // The 'u' forms (lbzu/lhzu/lhau/lwzu/ldu) update the base register.
+    if (name === 'lbz' || name === 'lbzu') return this.emitLoad(insn, 'none', 1, RT);
+    if (name === 'lhz' || name === 'lhzu') return this.emitLoad(insn, 'none', 2, RT);
+    if (name === 'lha' || name === 'lhau') return this.emitLoad(insn, 's16', 2, RT);
     if (name === 'lwz' || name === 'lwzu') return this.emitLoad(insn, 'none', 4, RT);
     if (name === 'lwa') return this.emitLoad(insn, 's32', 4, RT);
     if (name === 'ld' || name === 'ldu') return this.emitLoad(insn, 'none', 8, RT);
@@ -881,11 +1024,29 @@ Object.assign(FragmentCompiler.prototype, {
       const signed = name === 'lwax' ? 's32' : 'none';
       return this.emitLoad(insn, signed, size, RT);
     }
+    // lwarx: load a word and reserve the addressed location. The word is
+    // sign-extended; the reservation is held until the matching stwcx.
+    if (name === 'lwarx') return this.emitLoadReserve(insn, 4, RT);
     // ===== stores =====
-    if (name === 'stb') return this.emitStore(insn, 1, RT);
-    if (name === 'sth') return this.emitStore(insn, 2, RT);
+    // stwcx.: store a word and clear the reservation. The store only
+    // happens while the reservation still covers the addressed word.
+    if (name === 'stwcx.') return this.emitStoreConditional(insn, 4, RT);
+    if (name === 'stb' || name === 'stbu') return this.emitStore(insn, 1, RT);
+    if (name === 'sth' || name === 'sthu') return this.emitStore(insn, 2, RT);
     if (name === 'stw' || name === 'stwu') return this.emitStore(insn, 4, RT);
     if (name === 'std' || name === 'stdu') return this.emitStore(insn, 8, RT);
+    // lmw/stmw move a register range to/from consecutive words. The base
+    // register is never updated (unlike the 'u' forms).
+    if (name === 'lmw' || name === 'stmw') {
+      const ops = [];
+      const first = RT;
+      for (let r = first; r < 32; r++) {
+        const sub = { ...insn, RT: r, SIMM: (insn.SIMM ?? 0) + 4 * (r - first) };
+        if (name === 'lmw') ops.push(...this.emitLoad(sub, 'none', 4, r));
+        else ops.push(...this.emitStore(sub, 4, r));
+      }
+      return ops;
+    }
     if (name === 'stbx' || name === 'sthx' || name === 'stwx' || name === 'stdx') {
       const size = { stbx: 1, sthx: 2, stwx: 4, stdx: 8 }[name];
       return this.emitStore(insn, size, RT);
@@ -900,8 +1061,10 @@ Object.assign(FragmentCompiler.prototype, {
     //           fsel           : FRT <- (FRA >= 0) ? FRC : FRB
     //   X-form  fmr/fneg/fabs/fnabs/frsp/fsqrt : FRT <- op(FRB)
     //           fcmpu/fcmpo                      : CRFD <- compare(FRA, FRB)
-    if (name === 'lfd' || name === 'lfs') return this.emitFpLoad(insn, name === 'lfd' ? 8 : 4);
-    if (name === 'stfd' || name === 'stfs') return this.emitFpStore(insn, name === 'stfd' ? 8 : 4);
+    if (name === 'lfd' || name === 'lfdu') return this.emitFpLoad(insn, 8);
+    if (name === 'lfs' || name === 'lfsu') return this.emitFpLoad(insn, 4);
+    if (name === 'stfd' || name === 'stfdu') return this.emitFpStore(insn, 8);
+    if (name === 'stfs' || name === 'stfsu') return this.emitFpStore(insn, 4);
     if (name === 'fmr') return [...O.global_get(32 + insn.FRB), ...O.global_set(32 + insn.FRT)];
     if (name === 'fneg') return [...O.global_get(32 + insn.FRB), O.f64_neg, ...O.global_set(32 + insn.FRT)];
     if (name === 'fabs') return [...O.global_get(32 + insn.FRB), O.f64_abs, ...O.global_set(32 + insn.FRT)];
@@ -917,6 +1080,8 @@ Object.assign(FragmentCompiler.prototype, {
       return this.emitFpFused(insn);
     }
     if (name === 'fsel') return this.emitFpSel(insn);
+    if (name === 'fres') return this.emitFpRecip(insn);
+    if (name === 'frsqrte') return this.emitFpRsqrte(insn);
     if (name === 'fcmpu' || name === 'fcmpo') return this.emitFpCmp(insn);
 
     return this.unimplInsn(insn);
@@ -1060,7 +1225,8 @@ Object.assign(FragmentCompiler.prototype, {
       case 'sld':
         out = [...O.global_get(RA), ...O.global_get(RB), ...O.i64_const(63n), O.i64_and, O.i64_shl, ...O.global_set(RT)]; break;
       case 'srwi': // M-form: dest is the rA field, source the rS field
-        out = [...O.global_get(insn.RS ?? RA), O.i32_wrap_i64, ...O.i32_const(insn.SH), O.i32_shr_u, O.i64_extend_i32_u, ...O.global_set(RA)]; break;
+        // srwi RA,RS,n = rlwinm RA,RS,32-n,0,n -> a logical right shift by n.
+        out = [...O.global_get(insn.RS ?? RA), O.i32_wrap_i64, ...O.i32_const(32 - insn.SH), O.i32_shr_u, O.i64_extend_i32_u, ...O.global_set(RA)]; break;
       case 'srw':
         out = [...O.global_get(RA), O.i32_wrap_i64, ...O.global_get(RB), O.i32_wrap_i64, ...O.i32_const(31), O.i32_and, O.i32_shr_u, O.i64_extend_i32_u, ...O.global_set(RT)]; break;
       case 'sraw':
@@ -1082,9 +1248,7 @@ Object.assign(FragmentCompiler.prototype, {
   emitRlwinm(insn) {
     const RA = insn.RA, RS = insn.RS ?? insn.RT; // M-form: rA = rotate(rS) & mask
     const SH = insn.SH, MB = insn.MB, ME = insn.ME;
-    let mask;
-    if (MB <= ME) mask = ((((1 << (ME - MB + 1)) - 1) << MB) >>> 0);
-    else mask = (~(((1 << (MB - ME - 1)) - 1) << (ME + 1))) >>> 0;
+    const mask = maskField(MB, ME, 32);
     const out = [
       ...O.global_get(RS), O.i32_wrap_i64, ...O.i32_const(SH), O.i32_rotl,
       ...O.i32_const(mask), O.i32_and, O.i64_extend_i32_u, ...O.global_set(RA),
@@ -1096,14 +1260,15 @@ Object.assign(FragmentCompiler.prototype, {
   emitRlwimi(insn) {
     const RA = insn.RA, RS = insn.RS ?? insn.RT; // M-form: rA = (rA & ~mask) | (rotate(rS) & mask)
     const SH = insn.SH, MB = insn.MB, ME = insn.ME;
-    let mask;
-    if (MB <= ME) mask = ((((1 << (ME - MB + 1)) - 1) << MB) >>> 0);
-    else mask = (~(((1 << (MB - ME - 1)) - 1) << (ME + 1))) >>> 0;
-    const keep = (~mask) >>> 0;
+    const mask = maskField(MB, ME, 32);
+    // rlwimi is a mask insert: the bits outside the mask keep their value,
+    // including the high-order half of rA.
+    const mask64 = BigInt(mask);
     const out = [
-      ...O.global_get(RA), O.i32_wrap_i64, ...O.i32_const(keep), O.i32_and,
-      ...O.global_get(RS), O.i32_wrap_i64, ...O.i32_const(SH), O.i32_rotl, ...O.i32_const(mask), O.i32_and,
-      O.i32_or, O.i64_extend_i32_u, ...O.global_set(RA),
+      ...O.global_get(RA), ...O.i64_const(~mask64), O.i64_and,
+      ...O.global_get(RS), O.i32_wrap_i64, ...O.i32_const(SH), O.i32_rotl,
+      O.i64_extend_i32_u, ...O.i64_const(mask64), O.i64_and,
+      O.i64_or, ...O.global_set(RA),
     ];
     if (insn.Rc) out.push(...O.global_get(RA), O.i32_wrap_i64, ...O.local_set(L_T32B), ...this.lifter.cr0FromI32Local());
     return out;
@@ -1112,9 +1277,7 @@ Object.assign(FragmentCompiler.prototype, {
   emitRlwnm(insn) {
     const RA = insn.RA, RS = insn.RS ?? insn.RT, RB = insn.RB; // M-form: rA = rotate(rS, rB) & mask
     const MB = insn.MB, ME = insn.ME;
-    let mask;
-    if (MB <= ME) mask = ((((1 << (ME - MB + 1)) - 1) << MB) >>> 0);
-    else mask = (~(((1 << (MB - ME - 1)) - 1) << (ME + 1))) >>> 0;
+    const mask = maskField(MB, ME, 32);
     const out = [
       ...O.global_get(RS), O.i32_wrap_i64,
       ...O.global_get(RB), O.i32_wrap_i64, ...O.i32_const(31), O.i32_and, O.i32_rotl,
@@ -1124,17 +1287,51 @@ Object.assign(FragmentCompiler.prototype, {
     return out;
   },
 
-  emitRldic(insn, name) {
-    const RA = insn.RA, RS = insn.RS ?? insn.RT; // MD-form: rA = rotate(rS) & mask
-    const SH = BigInt(insn.SH);
-    const MB = BigInt(insn.MB);
+  /**
+   * 64-bit rotate-and-mask family.
+   *
+   *   MD-form  (immediate shift)   MDS-form (register shift)
+   *   rldicl rA,rS,SH,MB  mask MB..63      rldcl rA,rS,rB,MB  mask MB..63
+   *   rldicr rA,rS,SH,ME  mask 0..ME       rldcr rA,rS,rB,ME  mask 0..ME
+   *   rldic  rA,rS,SH,MB  mask MB..63-SH
+   *   rldimi rA,rS,SH,MB  mask MB..63-SH   (inserted into rA)
+   *
+   * The mask ranges above are IBM bit numbers, where bit 0 is the most
+   * significant bit: "mask MB..63" therefore keeps the low-order 64-MB
+   * bits and clears the high-order MB bits (rldicl), "mask 0..ME" keeps the
+   * high-order ME+1 bits and clears the low-order 63-ME bits (rldicr), and
+   * rldic/rldimi keep the bits MB..63-SH. See the IBM AIX Assembler
+   * Language Reference pages for rldicl, rldicr, rldic, rldimi, rldcl and
+   * rldcr.
+   */
+  emitRld(insn, name) {
+    const RA = insn.RA, RS = insn.RS ?? insn.RT;
+    const SH = BigInt(insn.SH ?? 0);
     let mask;
-    if (name === 'rldicl') mask = MB === 0n ? 0xffffffffffffffffn : ((~0n) << (64n - MB)) & 0xffffffffffffffffn;
-    else mask = ((1n << (MB + 1n)) - 1n) & 0xffffffffffffffffn; // rldicr
-    const out = [
-      ...O.global_get(RS), ...O.i64_const(SH), O.i64_rotl,
-      ...O.i64_const(mask), O.i64_and, ...O.global_set(RA),
-    ];
+    switch (name) {
+      case 'rldicl': case 'rldcl': mask = maskField(insn.MB, 63, 64); break;
+      case 'rldicr': case 'rldcr': mask = maskField(0, insn.ME, 64); break;
+      case 'rldic': case 'rldimi': mask = maskField(insn.MB, 63 - Number(SH), 64); break;
+      default: mask = 0n; break;
+    }
+    // The MD-form shifts by the immediate; the MDS-form shifts by the low six
+    // bits of RB (WebAssembly's i64.rotl masks the count to 64 itself).
+    const shift = insn.RB !== undefined
+      ? [...O.global_get(insn.RB), ...O.i64_const(63n), O.i64_and]
+      : [...O.i64_const(SH)];
+    const rotated = [...O.global_get(RS), ...shift, O.i64_rotl];
+    let out;
+    if (name === 'rldimi') {
+      // The masked rotated value is inserted into rA; the other bits of rA
+      // are preserved.
+      out = [
+        ...O.global_get(RA), ...O.i64_const(~mask), O.i64_and,
+        ...rotated, ...O.i64_const(mask), O.i64_and, O.i64_or,
+        ...O.global_set(RA),
+      ];
+    } else {
+      out = [...rotated, ...O.i64_const(mask), O.i64_and, ...O.global_set(RA)];
+    }
     out.push(...this.cr0FromRT({ ...insn, RT: RA }, true));
     return out;
   },
@@ -1260,6 +1457,47 @@ Object.assign(FragmentCompiler.prototype, {
       ...O.global_set(32 + insn.FRT),
     ];
   },
+  /**
+   * fres: FRT <- 1/FRB (single-precision reciprocal estimate).
+   *
+   * The IBM AIX Assembler Language Reference specifies an estimate that is
+   * "correct to a precision of one part in 256 of the reciprocal of FRB"
+   * and states that "the value placed into FRT may vary between
+   * implementations, and between different executions on the same
+   * implementation" — the exact reciprocal is inside that bound, so it is
+   * used here. The operand is rounded to single precision first, because
+   * that is the precision the instruction works in.
+   *
+   * The documented special cases fall out of the division: -inf -> -0,
+   * +-0 -> +-inf, +inf -> +0, NaN -> NaN.
+   */
+  emitFpRecip(insn) {
+    const out = insn.single
+      ? [
+        ...O.f32_const(1.0), ...O.global_get(32 + insn.FRB), O.f32_demote_f64,
+        O.f32_div, O.f64_promote_f32,
+      ]
+      : [...O.f64_const(1.0), ...O.global_get(32 + insn.FRB), O.f64_div];
+    out.push(...O.global_set(32 + insn.FRT));
+    return out;
+  },
+  /**
+   * frsqrte: FRT <- 1/sqrt(FRB) (double-precision reciprocal square root
+   * estimate).
+   *
+   * The AIX reference gives the same "may vary between implementations"
+   * freedom with an error bound of one part in 32, so the exact value is
+   * used. The special cases match the reference table: a negative operand
+   * (and -inf) yields QNaN, +-0 yields +-inf and +inf yields +0 — all of
+   * which follow from the square root and the division.
+   */
+  emitFpRsqrte(insn) {
+    const out = [
+      ...O.f64_const(1.0), ...O.global_get(32 + insn.FRB), O.f64_sqrt, O.f64_div,
+    ];
+    out.push(...O.global_set(32 + insn.FRT));
+    return out;
+  },
 
   emitFpCmp(insn) {
     // FL-form: CRFD lives in bits 23-25 of the RT field.
@@ -1280,6 +1518,10 @@ Object.assign(FragmentCompiler.prototype, {
     const FRET = insn.FRT ?? insn.RT;
     const ea = (insn.RB !== undefined ? this.eaX(insn) : this.eaD(insn));
     const out = [...ea, ...O.local_set(L_T64)];
+    // locked-prefix: update RA for -u forms AFTER ea is captured
+    if (this._writebackRA(insn)) {
+      out.push(...O.local_get(L_T64), ...O.global_set(insn.RA));
+    }
     out.push(...this.mmioAddrCheck(), ...O.if_(0x7e));
     out.push(...O.local_get(L_T64), ...O.i32_const(size), ...O.call(this.lifter.imMMIO_LOAD));
     out.push(O.else);
@@ -1304,6 +1546,10 @@ Object.assign(FragmentCompiler.prototype, {
     const FRS = insn.FRT ?? insn.RT;
     const ea = (insn.RB !== undefined ? this.eaX(insn) : this.eaD(insn));
     const out = [...ea, ...O.local_set(L_T64)];
+    // locked-prefix: update RA for -u forms AFTER ea is captured
+    if (this._writebackRA(insn)) {
+      out.push(...O.local_get(L_T64), ...O.global_set(insn.RA));
+    }
     if (size === 8) {
       out.push(...O.global_get(32 + FRS), O.i64_reinterpret_f64, ...O.local_set(L_T64B));
     } else {

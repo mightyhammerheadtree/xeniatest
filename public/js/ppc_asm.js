@@ -21,6 +21,7 @@
  *   fadd f1, f2, f3 / fmul f1, f2, f3   A-form float arithmetic
  *   fmadd f1, f2, f3, f4 / fsel f1, f2, f3, f4
  *   fcmpu crf, f1, f2 / frsp f1, f2     float compare / round to single
+ *   rldicl r1, r2, 16, 8 / rldicr r1, r2, 0, 31   64-bit rotate and mask
  *   # comment     (also // and ;)
  *
  * Assembled bytes are exactly what a big-endian Xenon would fetch.
@@ -91,24 +92,33 @@ function buildEncoders() {
   enc.mr = ([rd, rs]) => (31 << 26) | (rd << 21) | (rs << 16) | (rs << 11) | (444 << 1);
   enc.nop = () => (24 << 26); // ori r0, r0, 0
   enc.mulli = ([rt, ra, imm]) => (7 << 26) | (rt << 21) | (ra << 16) | (imm & 0xffff);
-  // Loads / stores.
-  enc.lbz = ([rt, ra, d]) => (34 << 26) | (rt << 21) | (ra << 16) | (d & 0xffff);
-  enc.lhz = ([rt, ra, d]) => (40 << 26) | (rt << 21) | (ra << 16) | (d & 0xffff);
-  enc.lwz = ([rt, ra, d]) => (32 << 26) | (rt << 21) | (ra << 16) | (d & 0xffff);
-  enc.stb = ([rs, ra, d]) => (38 << 26) | (rs << 21) | (ra << 16) | (d & 0xffff);
-  enc.sth = ([rs, ra, d]) => (44 << 26) | (rs << 21) | (ra << 16) | (d & 0xffff);
-  enc.stw = ([rs, ra, d]) => (36 << 26) | (rs << 21) | (ra << 16) | (d & 0xffff);
+  // Loads / stores. The D-form opcodes follow the IBM AIX Assembler
+  // Language Reference (Appendix F): lwz 32, lwzu 33, lbz 34, lbzu 35,
+  // stw 36, stwu 37, stb 38, stbu 39, lhz 40, lhzu 41, lha 42, lhau 43,
+  // sth 44, sthu 45, lmw 46, stmw 47.
+  const dForm = (op) => ([rt, ra, d]) => (op << 26) | (rt << 21) | (ra << 16) | (d & 0xffff);
+  enc.lwz = dForm(32); enc.lwzu = dForm(33);
+  enc.lbz = dForm(34); enc.lbzu = dForm(35);
+  enc.stw = dForm(36); enc.stwu = dForm(37);
+  enc.stb = dForm(38); enc.stbu = dForm(39);
+  enc.lhz = dForm(40); enc.lhzu = dForm(41);
+  enc.lha = dForm(42); enc.lhau = dForm(43);
+  enc.sth = dForm(44); enc.sthu = dForm(45);
+  enc.lmw = dForm(46); enc.stmw = dForm(47);
   // DS-form (ld/lwa/std): displacement is a signed 16-bit ds<<2.
   const ds = (op, xo) => ([rt, ra, d]) =>
     (op << 26) | (rt << 21) | (ra << 16) | (((d >> 2) & 0x3fff) << 2) | xo;
   enc.ld = ds(58, 0);
+  enc.ldu = ds(58, 1);
   enc.lwa = ds(58, 2);
   enc.std = ([rs, ra, d]) => (62 << 26) | (rs << 21) | (ra << 16) | (((d >> 2) & 0x3fff) << 2);
+  enc.stdu = ([rs, ra, d]) => (62 << 26) | (rs << 21) | (ra << 16) | (((d >> 2) & 0x3fff) << 2) | 1;
   // FP loads/stores, D-form (fpr = {fp:n} sentinel — see resolveInstructionOperands).
-  enc.lfd = ([frt, ra, d]) => (50 << 26) | (frt.fp << 21) | (ra << 16) | (d & 0xffff);
-  enc.stfd = ([frs, ra, d]) => (54 << 26) | (frs.fp << 21) | (ra << 16) | (d & 0xffff);
-  enc.lfs = ([frt, ra, d]) => (48 << 26) | (frt.fp << 21) | (ra << 16) | (d & 0xffff);
-  enc.stfs = ([frs, ra, d]) => (52 << 26) | (frs.fp << 21) | (ra << 16) | (d & 0xffff);
+  const dFormFp = (op) => ([frt, ra, d]) => (op << 26) | (frt.fp << 21) | (ra << 16) | (d & 0xffff);
+  enc.lfd = dFormFp(50); enc.lfdu = dFormFp(51);
+  enc.lfs = dFormFp(48); enc.lfsu = dFormFp(49);
+  enc.stfd = dFormFp(54); enc.stfdu = dFormFp(55);
+  enc.stfs = dFormFp(52); enc.stfsu = dFormFp(53);
   // FP A-form: FRT 21-25, FRA 20-16, FRB 15-11, FRC 10-6, XO 5-1.
   // Operand order follows the IBM AIX assembler syntax:
   //   fadd fd,fa,fb      FRT <- FRA op FRB   (FRC reserved)
@@ -134,6 +144,12 @@ function buildEncoders() {
     (63 << 26) | (frt.fp << 21) | (frb.fp << 11) | (xo << 1);
   enc.fmr = fpX(72); enc.fneg = fpX(40); enc.fabs = fpX(264); enc.fnabs = fpX(136);
   enc.frsp = fpX(12); enc.fsqrt = fpX(22);
+  // Reciprocal estimates (A-form, FRB only):
+  //   fres frt,frb   (opcode 59, XO 24) single-precision 1/frb
+  //   frsqrte frt,frb (opcode 63, XO 26) double-precision 1/sqrt(frb)
+  const fpRecip = (op, xo) => ([frt, frb]) =>
+    (op << 26) | (frt.fp << 21) | (frb.fp << 11) | (xo << 1);
+  enc.fres = fpRecip(59, 24); enc.frsqrte = fpRecip(63, 26);
   // FP compare: CRFD 23-25, FRA 16-20, FRB 11-15.
   const fpCmp = (xo) => ([crfd, fra, frb]) =>
     (63 << 26) | ((crfd & 7) << 23) | (fra.fp << 16) | (frb.fp << 11) | (xo << 1);
@@ -161,17 +177,56 @@ function buildEncoders() {
   enc.mflr = ([rt]) => enc.mfspr([rt, REG_NAMES.lr]);
   enc.mtxer = ([rt]) => enc.mtspr([REG_NAMES.xer, rt]);
   // Calls. blr = bclr with BO=0b10100, BI=0, LK=0.
-  enc.blr = () => (19 << 26) | (20 << 21) | (16 << 1);
-  enc.blrl = () => (19 << 26) | (20 << 21) | (16 << 1) | 1;
+  // The register-indirect branches take an explicit BO/BI pair; BO=20
+  // (0b10100) is the unconditional form used by blr/bctr, and the linked
+  // forms add LK=1.
+  const bcReg = (xo, lk = 0) => (args = []) => {
+    const bo = args.length >= 2 ? (args[0] & 31) : 20;
+    const bi = args.length >= 2 ? (args[1] & 31) : 0;
+    return (19 << 26) | (bo << 21) | (bi << 16) | (xo << 1) | lk;
+  };
+  enc.blr = bcReg(16);
+  enc.blrl = bcReg(16, 1);
+  enc.bclr = bcReg(16);
   // bcctr with BO=0b10100, BI=0, XO=528.
-  enc.bctr = () => (19 << 26) | (20 << 21) | (528 << 1);
-  enc.bctrl = () => (19 << 26) | (20 << 21) | (528 << 1) | 1;
+  enc.bctr = bcReg(528);
+  enc.bctrl = bcReg(528, 1);
+  enc.bcctr = bcReg(528);
   // 32-bit rotate/mask: MB,ME are 5-bit fields.
   enc.rlwinm = ([ra, rs, sh, mb, me]) => (21 << 26) | (rs << 21) | (ra << 16) | ((sh & 31) << 11) | ((mb & 31) << 6) | ((me & 31) << 1);
+  // rlwimi/rlwnm share the M-form field layout: RS 6-10, rA 11-15,
+  // SH/rB 16-20, MB 21-25, ME 26-30, Rc 31.
+  enc.rlwimi = ([ra, rs, sh, mb, me]) => (20 << 26) | (rs << 21) | (ra << 16) | ((sh & 31) << 11) | ((mb & 31) << 6) | ((me & 31) << 1);
+  enc.rlwnm = ([ra, rs, rb, mb, me]) => (23 << 26) | (rs << 21) | (ra << 16) | (rb << 11) | ((mb & 31) << 6) | ((me & 31) << 1);
   enc.slwi = ([ra, rs, sh]) => enc.rlwinm([ra, rs, sh, 0, 31 - sh]);
-  enc.srwi = ([ra, rs, sh]) => enc.rlwinm([ra, rs, sh, sh, 31]);
+  // srwi RA,RS,n = rlwinm RA,RS,32-n,n,31 (IBM AIX extended mnemonics):
+  // rotate right by n and keep the low 32-n bits.
+  enc.srwi = ([ra, rs, sh]) => enc.rlwinm([ra, rs, (32 - sh) & 31, sh & 31, 31]);
+  // 64-bit rotate-and-mask, MD-form (opcode 30): the extended opcode is the
+  // 3-bit field in bits 2-4 and bit 1 carries SH[5].
+  //   rldicl rd,rs,sh,mb : rd = rotl(rs,sh) & mask(mb..63)
+  //   rldicr rd,rs,sh,me : rd = rotl(rs,sh) & mask(0..me)
+  //   rldic  rd,rs,sh,mb : rd = rotl(rs,sh) & mask(mb..63-sh)
+  //   rldimi rd,rs,sh,mb : rd ^= rotl(rs,sh) & mask(mb..63-sh)
+  const rldMD = (xo) => ([rd, rs, sh, mask]) =>
+    (30 << 26) | (rs << 21) | (rd << 16) | ((sh & 31) << 11) | ((mask & 0x3f) << 5) |
+    (xo << 2) | (((sh >> 5) & 1) << 1);
+  enc.rldicl = rldMD(0); enc.rldicr = rldMD(1); enc.rldic = rldMD(2); enc.rldimi = rldMD(3);
+  // 64-bit rotate-and-mask, MDS-form (opcode 30): the extended opcode is the
+  // 4-bit field in bits 1-4 and bits 11-15 hold the shift-amount register.
+  //   rldcl rd,rs,rb,mb : rd = rotl(rs,rb&63) & mask(mb..63)
+  //   rldcr rd,rs,rb,me : rd = rotl(rs,rb&63) & mask(0..me)
+  const rldMDS = (xo) => ([rd, rs, rb, mask]) =>
+    (30 << 26) | (rs << 21) | (rd << 16) | (rb << 11) | ((mask & 0x3f) << 5) | (xo << 1);
+  enc.rldcl = rldMDS(8); enc.rldcr = rldMDS(9);
   // Indexed loads X-form (XO in bits 11..15, destination RT at field0).
   enc.lwzx = ([rt, ra, rb]) => (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (23 << 1);
+  // lwarx: load word and reserve. The base encoding 0x7c000028 gives the
+  // extended opcode 20 (see the Linux kernel's ppc-opcode.h).
+  enc.lwarx = ([rt, ra, rb]) => (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (20 << 1);
+  // stwcx.: store word and clear exclusive. XO 150 with Rc=1 — the partner
+  // of lwarx; the store only happens while the reservation still holds.
+  enc['stwcx.'] = ([rs, ra, rb]) => (31 << 26) | (rs << 21) | (ra << 16) | (rb << 11) | (150 << 1) | 1;
   enc.lbzx = ([rt, ra, rb]) => (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (87 << 1);
   enc.lhzx = ([rt, ra, rb]) => (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (279 << 1);
   // sc with LEV=0.
@@ -180,11 +235,20 @@ function buildEncoders() {
 }
 
 // Branch condition table: mnemonic => {bo, bi}
+// The BO values follow the IBM AIX Assembler Language Reference (Extended
+// Mnemonics of Branch Instructions):
+//   BO=12 branch if the condition is true      (beq/blt/bgt/bso)
+//   BO=4  branch if the condition is false     (bne/bge/ble/bns)
+//   BO=16 decrement the CTR, branch if CTR!=0  (bdnz)
+//   BO=18 decrement the CTR, branch if CTR==0  (bdz)
+// The BI field selects the CR0 condition bit: 0 = LT, 1 = GT, 2 = EQ,
+// 3 = SO. A branch on another CR field uses the generic `bc` form.
 const BCOND = {
   beq: { bo: 12, bi: 2 }, bne: { bo: 4, bi: 2 },
   blt: { bo: 12, bi: 0 }, bgt: { bo: 12, bi: 1 },
   bge: { bo: 4, bi: 0 }, ble: { bo: 4, bi: 1 },
-  bdnz: { bo: 18, bi: 0 }, bdz: { bo: 16, bi: 0 },
+  bso: { bo: 12, bi: 3 }, bns: { bo: 4, bi: 3 },
+  bdnz: { bo: 16, bi: 0 }, bdz: { bo: 18, bi: 0 },
 };
 
 function parseImm16(value) {
@@ -296,7 +360,7 @@ export function assemble(source) {
       const li = (disp >> 2) & 0xffffff;
       word = (18 << 26) | (li << 2) | (item.mnemo === 'bl' ? 1 : 0);
     } else if (item.mnemo === 'bc') {
-      // bc BO, BI, target
+      // bc BO, BI, target [, lk]
       const toks = splitOperands(item.args);
       if (toks.length < 3) throw new Error(`line ${item.lineno + 1}: bc needs BO, BI, target`);
       const bo = Number(toks[0]), bi = Number(toks[1]);
@@ -306,7 +370,8 @@ export function assemble(source) {
         throw new Error(`line ${item.lineno + 1}: branch out of range (${disp} bytes)`);
       }
       const bd = ((disp >> 2) & 0x3fff) << 2;
-      word = (16 << 26) | (bo << 21) | (bi << 16) | bd;
+      const lk = toks[3] === 'lk' ? 1 : 0;
+      word = (16 << 26) | (bo << 21) | (bi << 16) | bd | lk;
     } else if (item.mnemo in encoders) {
       const resolved = ops;
       word = encoders[item.mnemo](resolved) >>> 0;
@@ -373,6 +438,8 @@ function resolveInstructionOperands(item, symbols) {
   const out = [];
   for (let i = 0; i < toks.length; i++) {
     const tok = toks[i];
+    // The branch mnemonics take an optional trailing `lk` keyword.
+    if (tok.toLowerCase() === 'lk') continue;
     const mem = /^([^()]*)\(([^()]+)\)$/.exec(tok);
     if (mem) {
       const ra = parseRegister(mem[2].trim());
