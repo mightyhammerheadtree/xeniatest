@@ -7,6 +7,37 @@
  * { name: 'op<primary>' } and are rejected loudly by the lifter.
  */
 
+/**
+ * X-form (primary opcode 31).
+ *
+ * The extended opcodes follow the IBM AIX Assembler Language Reference,
+ * Appendix F ("PowerPC instructions") and are cross-checked against QEMU's
+ * decodetree (target/ppc/insn32.decode) and LLVM's PowerPC backend.
+ *
+ * The table stores the *ten bit* extended opcode field of the instruction
+ * (word bits 1-10): for the arithmetic forms that field is OE<<9 | XO
+ * (add is XO 266 with OE=0), and for the forms without an OE bit it is the
+ * ISA's own ten bit number (lswi 597, stswi 725, sync 598, ...). The
+ * "with update indexed" forms sit 32 above their plain counterpart
+ * (lbzx 87 → lbzux 119, lwzx 23 → lwzux 55, stwx 151 → stwux 183, ...);
+ * the AIX table lists lhzux as 331, which breaks that pattern — 311
+ * (lhzx 279 + 32) is the encoding that matches the rest of the family and
+ * the value the Linux kernel, LLVM and QEMU use.
+ *
+ * Four forms need a mask of their own:
+ *   - sradi is an XS-form: its nine bit extended opcode lives in word bits
+ *     2-10 and word bit 1 carries SH[5], so the opcode mask has to stop at
+ *     bit 1 (0xfc0007fc) or every shift of 32 or more decodes as an
+ *     unknown instruction.
+ *   - stdcx. is XO 214 with Rc=1 (like stwcx., XO 150 with Rc=1), so its
+ *     mask covers the Rc bit (0xfc0007ff).
+ *   - mfcr (XO 19) and mtcrf (XO 144) are XFX forms: bit 20 tells them
+ *     apart from mfocrf/mtocrf, which set it (binutils' XFXM macro puts
+ *     the p4 flag in bit 20), so the mask covers bit 20 as well
+ *     (0xfc1007fe).
+ *   - dcbz (XO 1014) has no rT field (binutils' XRT_MASK), so its mask
+ *     covers the whole rT field (0xffe007ff).
+ */
 const X31 = [
   [0x54000000, 0xfc0007fe, 'rlwinm'],
   [0x5c000000, 0xfc0007fe, 'rlwnm'],
@@ -16,8 +47,9 @@ const X31 = [
   [0x7c0006ac, 0xffffffff, 'eieio'],
   [0x7c000010, 0xfc0007fe, 'subfc'],
   [0x7c000014, 0xfc0007fe, 'addc'],
-  [0x7c000012, 0xfc0007fe, 'mulhd'],
+  [0x7c000012, 0xfc0007fe, 'mulhdu'],
   [0x7c000016, 0xfc0007fe, 'mulhwu'],
+  [0x7c000026, 0xfc1007fe, 'mfcr'],
   [0x7c000028, 0xfc0007fe, 'lwarx'],
   // stwcx.: XO 150 with Rc=1 — the conditional store that completes a
   // load-and-reserve pair. Its mask covers bit 0 (Rc), which every other
@@ -26,46 +58,81 @@ const X31 = [
   [0x7c00002a, 0xfc0007fe, 'ldx'],
   [0x7c00002e, 0xfc0007fe, 'lwzx'],
   [0x7c000030, 0xfc0007fe, 'slw'],
+  [0x7c000034, 0xfc0007fe, 'cntlzw'],
   [0x7c000036, 0xfc0007fe, 'sld'],
   [0x7c000038, 0xfc0007fe, 'and'],
   [0x7c000040, 0xfc0007fe, 'cmpl'],
   [0x7c000050, 0xfc0007fe, 'subf'],
+  [0x7c00006a, 0xfc0007fe, 'ldux'],
+  [0x7c00006c, 0xfc0007fe, 'dcbst'],
+  [0x7c00006e, 0xfc0007fe, 'lwzux'],
   [0x7c000078, 0xfc0007fe, 'andc'],
   [0x7c000092, 0xfc0007fe, 'mulhd'],
   [0x7c000096, 0xfc0007fe, 'mulhw'],
+  [0x7c0000a8, 0xfc0007fe, 'ldarx'],
+  [0x7c0000ac, 0xfc0007fe, 'dcbf'],
   [0x7c0000ae, 0xfc0007fe, 'lbzx'],
+  [0x7c0000d0, 0xfc0007fe, 'neg'],
+  [0x7c0000ee, 0xfc0007fe, 'lbzux'],
+  [0x7c000120, 0xfc1007fe, 'mtcrf'],
+  [0x7c00026c, 0xfc0007fe, 'eciwx'],
   [0x7c0000f8, 0xfc0007fe, 'nor'],
   [0x7c000110, 0xfc0007fe, 'subfe'],
   [0x7c000114, 0xfc0007fe, 'adde'],
   [0x7c00012a, 0xfc0007fe, 'stdx'],
   [0x7c00012e, 0xfc0007fe, 'stwx'],
+  [0x7c00016a, 0xfc0007fe, 'stdux'],
+  [0x7c00016e, 0xfc0007fe, 'stwux'],
   [0x7c000190, 0xfc0007fe, 'subfze'],
   [0x7c000194, 0xfc0007fe, 'addze'],
+  [0x7c0001ad, 0xfc0007ff, 'stdcx.'],
   [0x7c0001ae, 0xfc0007fe, 'stbx'],
   [0x7c0001d0, 0xfc0007fe, 'subfme'],
   [0x7c0001d2, 0xfc0007fe, 'mulld'],
   [0x7c0001d4, 0xfc0007fe, 'addme'],
   [0x7c0001d6, 0xfc0007fe, 'mullw'],
+  [0x7c0001ec, 0xfc0007fe, 'dcbtst'],
+  [0x7c0001ee, 0xfc0007fe, 'stbux'],
   [0x7c000214, 0xfc0007fe, 'add'],
+  [0x7c00022c, 0xfc0007fe, 'dcbt'],
   [0x7c00022e, 0xfc0007fe, 'lhzx'],
   [0x7c000238, 0xfc0007fe, 'eqv'],
+  [0x7c00026e, 0xfc0007fe, 'lhzux'],
   [0x7c000278, 0xfc0007fe, 'xor'],
   [0x7c0002a6, 0xfc0007fe, 'mfspr'],
   [0x7c0002aa, 0xfc0007fe, 'lwax'],
+  [0x7c0002ae, 0xfc0007fe, 'lhax'],
+  [0x7c0002ea, 0xfc0007fe, 'lwaux'],
+  [0x7c0002ee, 0xfc0007fe, 'lhaux'],
   [0x7c00032e, 0xfc0007fe, 'sthx'],
+  [0x7c00036e, 0xfc0007fe, 'sthux'],
   [0x7c000378, 0xfc0007fe, 'or'],
   [0x7c000392, 0xfc0007fe, 'divdu'],
   [0x7c000396, 0xfc0007fe, 'divwu'],
   [0x7c0003a6, 0xfc0007fe, 'mtspr'],
   [0x7c0003d2, 0xfc0007fe, 'divd'],
   [0x7c0003d6, 0xfc0007fe, 'divw'],
+  [0x7c000400, 0xfc0007fe, 'mcrxr'],
+  [0x7c00042e, 0xfc0007fe, 'lfsx'],
   [0x7c000430, 0xfc0007fe, 'srw'],
+  [0x7c00046e, 0xfc0007fe, 'lfsux'],
+  [0x7c0004ae, 0xfc0007fe, 'lfdx'],
+  [0x7c0004ee, 0xfc0007fe, 'lfdux'],
+  [0x7c00052e, 0xfc0007fe, 'stfsx'],
+  [0x7c00056e, 0xfc0007fe, 'stfsux'],
+  [0x7c0005ae, 0xfc0007fe, 'stfdx'],
+  [0x7c0005ee, 0xfc0007fe, 'stfdux'],
   [0x7c000630, 0xfc0007fe, 'sraw'],
   [0x7c000670, 0xfc0007fe, 'srawi'],
-  [0x7c000674, 0xfc0007fe, 'sradi'],
+  [0x7c000674, 0xfc0007fc, 'sradi'],
   [0x7c000734, 0xfc0007fe, 'extsh'],
   [0x7c000774, 0xfc0007fe, 'extsb'],
+  [0x7c0007ac, 0xfc0007fe, 'icbi'],
+  [0x7c0007ae, 0xfc0007fe, 'stfiwx'],
   [0x7c0007b4, 0xfc0007fe, 'extsw'],
+  // dcbz: zero the cache block at the effective address. The instruction has
+  // no rT field, so the mask covers it (binutils' XRT_MASK).
+  [0x7c0007ec, 0xffe007ff, 'dcbz'],
 ];
 
 /**
@@ -241,6 +308,12 @@ export function decodeInstruction(word, address) {
       if (XO === 50) return a('rfi', { BO, BI, XO, LK, ends: true });
       if (XO === 18) return a('rfid', { BO, BI, XO, LK, ends: true });
       if (XO === 150) return a('isync', { BO, BI, XO, LK });
+      if (XO === 0) {
+        // mcrf crfD, crfS — the XL form (opcode 19, XO 0): CR field crfS is
+        // copied into CR field crfD (LLVM's XLForm_3 puts BF in bits 23-25
+        // and BFA in bits 18-20).
+        return a('mcrf', { BO, BI, XO, LK, CRFD: (word >>> 23) & 7, CRFS: (word >>> 18) & 7 });
+      }
       if (XO === 16 || XO === 528) {
         // BO=20 (0b10100) is the unconditional form (blr/bctr); any other
         // BO makes the branch conditional (bclr/bcctr).
@@ -324,6 +397,24 @@ export function decodeInstruction(word, address) {
         base.L = (word >>> 21) & 1;
       }
       if (name === 'mfspr' || name === 'mtspr') base.SPR = sprOf(word);
+      if (name === 'sradi') {
+        // sradi is an XS-form: the destination is the rA field and the
+        // source the rS field, and the six bit shift amount is split:
+        // SH[4:0] sits in bits 11-15 (binutils' extract_sh6) while SH[5]
+        // rides in bit 1 next to the extended opcode.
+        base.RS = RT;
+        base.SH = (((word >>> 1) & 1) << 5) | ((word >>> 11) & 31);
+      }
+      if (name === 'stfiwx') {
+        // stfiwx stores the FPR named by the rT field (binutils' FRS).
+        base.FRS = RT;
+      }
+      if (name === 'mtcrf') {
+        // mtcrf's FXM mask selects the CR fields to update: bit i of FXM
+        // selects CR field 7-i (binutils' XFXM macro puts FXM in bits
+        // 12-19; QEMU's trans_MTCRF writes cpu_crf[7 - crn]).
+        base.FXM = (word >>> 12) & 0xff;
+      }
       return a(name ?? ('x31_' + ((word >>> 1) & 0x3ff).toString(16)), base);
     }
     // D-form load/store opcodes (IBM AIX Assembler Language Reference,
