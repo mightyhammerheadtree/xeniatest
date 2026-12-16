@@ -36,6 +36,18 @@ import './hle_tables.js'; // UMD side effect: sets globalThis.XenonHLETables (or
 
 export const GUEST_MEM_MASK = 0x03ffffff; // 64 MiB flat arena
 export const GUEST_MEM_SIZE = 64 * 1024 * 1024;
+
+/**
+ * The cache block size that dcbz zeroes.
+ *
+ * dcbz has no rT field; it zeroes the cache block that holds the
+ * effective address (QEMU's dcbz_common aligns the address down to the
+ * data cache line and zeroes dcbz_size bytes). The recompiler has no
+ * cache — its memory is coherent — so the only visible effect left is
+ * the zeroing, and this is the size of the region that gets zeroed.
+ * 64 bytes is the data cache line of the 64-bit PowerPC cores.
+ */
+const DCBZ_LINE = 64;
 export const MMIO_BASE = 0x00f00000;
 export const MMIO_END = 0x00f01000;
 export const GPU_MMIO_BASE = 0x00f02000;
@@ -54,6 +66,28 @@ const G = {
   RESERV: 68,      // i32 — address reserved by lwarx (0xffffffff = none)
 };
 const L_BLK = 0, L_T64 = 1, L_T64B = 2, L_T32 = 3, L_T32B = 4;
+
+/**
+ * The load/store forms that write the effective address back into their
+ * base register.
+ *
+ * There are two families and they are told apart by their spelling rather
+ * than by a suffix test: the D-form variants end in "u" (lbzu, lwzu, ldu,
+ * stbu, ... plus the floating-point lfsu/lfdu/stfsu/stfdu) and the indexed
+ * variants end in "ux" (lbzux, lhzux, lhaux, lwzux, lwaux, ldux and their
+ * store counterparts, plus lfsux/ldfdux/stfsux/stfdux). A suffix test for
+ * "u" alone silently drops the write-back of every indexed update form.
+ */
+const UPDATE_FORMS = new Set([
+  // D-form (and DS-form) update variants.
+  'lbzu', 'lhzu', 'lhau', 'lwzu', 'ldu',
+  'stbu', 'sthu', 'stwu', 'stdu',
+  'lfsu', 'lfdu', 'stfsu', 'stfdu',
+  // Indexed (X-form) update variants.
+  'lbzux', 'lhzux', 'lhaux', 'lwzux', 'lwaux', 'ldux',
+  'stbux', 'sthux', 'stwux', 'stdux',
+  'lfsux', 'lfdux', 'stfsux', 'stfdux',
+]);
 
 const IMAGE_BASE_DEFAULT = 0x10000;
 
@@ -336,6 +370,7 @@ class Lifter {
     this.tyI64 = this.b.addType([0x7e], []);
     this.tyI64I32 = this.b.addType([0x7e, 0x7f], []);
     this.tyI64I64I32 = this.b.addType([0x7e, 0x7e, 0x7f], []);
+    this.tyMulHigh = this.b.addType([0x7e, 0x7e, 0x7f], [0x7e]);
     // Imports (indices 0..4 are imports)
     this.imPUTC = this.b.addImport('xenorecomp', 'putc', this.tyI32);
     this.imEXIT = this.b.addImport('xenorecomp', 'exit', this.tyI32);
@@ -349,6 +384,8 @@ class Lifter {
     // Local helper (function index 7, right after the imports): writes r0..r31
     // big-endian into HLE_CTX_ADDR for the HLE host. Body is spliced in at build time.
     this.storeCtxIndex = this.b.addFunction(this.tyNone, [[1, 0x7e], [1, 0x7f]], []);
+    // Local helper: the high 64 bits of a 64x64 product (mulhd/mulhdu).
+    this.mulHighIndex = this.b.addFunction(this.tyMulHigh, [[11, 0x7e]], []);
     // Memory: 64 MiB flat arena, fixed (no growth, no OOM).
     this.b.addMemory(1024, 1024);
     // Guest state globals
@@ -451,6 +488,75 @@ function buildStoreCtxOps() {
   }
   return flattenOps(ops);
 }
+
+/**
+ * Build the body of the local `mul_high` helper: the high 64 bits of the
+ * 128-bit product of two 64-bit values.
+ *
+ * WebAssembly has no 128-bit multiply, so the product is built from 32-bit
+ * halves (the schoolbook decomposition):
+ *
+ *   a = ah·2^32 + al,  b = bh·2^32 + bl
+ *   a·b = t3·2^64 + (t1 + t2)·2^32 + t0
+ *        with t0 = al·bl, t1 = ah·bl, t2 = al·bh, t3 = ah·bh
+ *
+ * The middle sum needs 65 bits, so it is carried explicitly: `m` holds the
+ * low 32 bits of (t1 + t2 + carry) and `hi` the bits above them.
+ *
+ * The signed form (mulhd) reuses the unsigned result: for two's-complement
+ * operands the signed product differs from the unsigned one by
+ * (a<0 ? b : 0) + (b<0 ? a : 0) times 2^64, which only changes the high
+ * half.
+ *
+ * Params: 0 = a, 1 = b, 2 = signed flag. Returns the high half.
+ */
+function buildMulHighOps() {
+  const O2 = Ops;
+  const M = 0xffffffffn;
+  // Params: 0 = multiplicand A, 1 = multiplicand B, 2 = signed flag (i32).
+  // Locals 3..13 are i64 scratch space.
+  //
+  // The high 64 bits of the 128-bit product are built from 32-bit halves:
+  //   A = ah*2^32 + al, B = bh*2^32 + bl
+  //   A*B = ah*bh*2^64 + (ah*bl + al*bh)*2^32 + al*bl
+  // The middle coefficient is summed in two halves so that no intermediate
+  // 64-bit value overflows.
+  const ops = [];
+  const set = (idx, ...src) => { ops.push(...src, ...O2.local_set(idx)); };
+  set(3, ...O2.local_get(0), ...O2.i64_const(M), O2.i64_and);   // al
+  set(4, ...O2.local_get(0), ...O2.i64_const(32n), O2.i64_shr_u); // ah
+  set(5, ...O2.local_get(1), ...O2.i64_const(M), O2.i64_and);   // bl
+  set(6, ...O2.local_get(1), ...O2.i64_const(32n), O2.i64_shr_u); // bh
+  set(7, ...O2.local_get(3), ...O2.local_get(5), O2.i64_mul);   // al*bl
+  set(8, ...O2.local_get(4), ...O2.local_get(5), O2.i64_mul);   // ah*bl
+  set(9, ...O2.local_get(3), ...O2.local_get(6), O2.i64_mul);   // al*bh
+  set(10, ...O2.local_get(4), ...O2.local_get(6), O2.i64_mul);  // ah*bh
+  // mid = (ah*bl & 0xffffffff) + (al*bh & 0xffffffff) + (al*bl >> 32)
+  set(11,
+    ...O2.local_get(8), ...O2.i64_const(M), O2.i64_and,
+    ...O2.local_get(9), ...O2.i64_const(M), O2.i64_and, O2.i64_add,
+    ...O2.local_get(7), ...O2.i64_const(32n), O2.i64_shr_u, O2.i64_add);
+  // carry = (ah*bl >> 32) + (al*bh >> 32) + (mid >> 32)
+  set(12,
+    ...O2.local_get(8), ...O2.i64_const(32n), O2.i64_shr_u,
+    ...O2.local_get(9), ...O2.i64_const(32n), O2.i64_shr_u, O2.i64_add,
+    ...O2.local_get(11), ...O2.i64_const(32n), O2.i64_shr_u, O2.i64_add);
+  // unsigned high word = ah*bh + carry
+  set(13, ...O2.local_get(10), ...O2.local_get(12), O2.i64_add);
+  // The signed product differs from the unsigned one by (A<0 ? B : 0) and
+  // (B<0 ? A : 0) in the high word.
+  set(3,
+    ...O2.local_get(1), ...O2.i64_const(0n),
+    ...O2.local_get(0), ...O2.i64_const(0n), O2.i64_lt_s, O2.select);
+  set(4,
+    ...O2.local_get(0), ...O2.i64_const(0n),
+    ...O2.local_get(1), ...O2.i64_const(0n), O2.i64_lt_s, O2.select);
+  set(5, ...O2.local_get(13), ...O2.local_get(3), O2.i64_sub, ...O2.local_get(4), O2.i64_sub);
+  // result = signed ? signed high word : unsigned high word
+  ops.push(...O2.local_get(5), ...O2.local_get(13), ...O2.local_get(2), O2.select);
+  return flattenOps(ops);
+}
+
 
 // ---------- fragments / basic blocks ----------
 
@@ -720,7 +826,7 @@ Object.assign(FragmentCompiler.prototype, {
     return this._isUpdateForm(insn.name) && insn.RA !== 0;
   },
   _isUpdateForm(name) {
-    return name.length > 2 && name.endsWith('u') && (name.startsWith('l') || name.startsWith('st'));
+    return UPDATE_FORMS.has(name);
   },
   /**
    * lwarx — load a word and reserve the addressed location. The
@@ -936,26 +1042,34 @@ Object.assign(FragmentCompiler.prototype, {
     if (name === 'or' || name === 'and' || name === 'xor' || name === 'nor' || name === 'andc' || name === 'eqv') {
       return this.emitLogic(insn, name);
     }
+    // The D-form logical instructions write into the rA field (bits
+    // 16-20) and read their source from the rS field (bits 21-25):
+    // binutils' operand lists for ori/oris/xori/andi./andis. all start
+    // with RA, while the D-form arithmetic instructions (addi, addis,
+    // ...) write the rT field.
     if (name === 'ori' || name === 'oris' || name === 'xori' || name === 'xoris') {
       const shift = (name.endsWith('is')) ? 16 : 0;
       const imm = BigInt(UIMM << shift);
       const op = name.startsWith('or') ? O.i64_or : O.i64_xor;
-      return [...O.global_get(RA), ...O.i64_const(imm), op, ...O.global_set(RT)];
+      return [...O.global_get(RT), ...O.i64_const(imm), op, ...O.global_set(RA)];
     }
     if (name === 'andi.' || name === 'andis.') {
       const shift = name === 'andis.' ? 16 : 0;
       const imm = (UIMM << shift) >>> 0;
-      const out = [...O.global_get(RA), ...O.i64_const(BigInt(imm)), O.i64_and, ...O.global_set(RT)];
-      // CR0 from low 32 bits
-      out.push(...O.global_get(RT), O.i32_wrap_i64, ...O.local_set(L_T32B), ...this.lifter.cr0FromI32Local());
+      const out = [...O.global_get(RT), ...O.i64_const(BigInt(imm)), O.i64_and, ...O.global_set(RA)];
+      // CR0 from the low 32 bits of the result
+      out.push(...O.global_get(RA), O.i32_wrap_i64, ...O.local_set(L_T32B), ...this.lifter.cr0FromI32Local());
       return out;
     }
     // r0-r0 mr alias handled by 'or' generic path
 
     // ===== shifts / extends =====
-    if (name === 'extsb') return [...O.global_get(RA), O.i64_extend8_s, ...O.global_set(RT)];
-    if (name === 'extsh') return [...O.global_get(RA), O.i64_extend16_s, ...O.global_set(RT)];
-    if (name === 'extsw') return [...O.global_get(RA), O.i64_extend32_s, ...O.global_set(RT)];
+    // The extend family writes into the rA field and reads its source
+    // from the rS field, like the shifts and the logical instructions
+    // (LLVM's XForm_11r, binutils' {RA, RS} operand lists).
+    if (name === 'extsb') return [...O.global_get(RT), O.i64_extend8_s, ...O.global_set(RA)];
+    if (name === 'extsh') return [...O.global_get(RT), O.i64_extend16_s, ...O.global_set(RA)];
+    if (name === 'extsw') return [...O.global_get(RT), O.i64_extend32_s, ...O.global_set(RA)];
     if (name === 'slwi' || name === 'slw' || name === 'sld') {
       const sh = name === 'slwi' ? [O.i32_const(insn.SH)] : null;
       return this.emitShift(insn, name);
@@ -990,10 +1104,42 @@ Object.assign(FragmentCompiler.prototype, {
       out.push(...this.cr0FromRT(insn, true));
       return out;
     }
-    if (name === 'mulhw' || name === 'mulhwu' || name === 'mulhd' || name === 'mulhdu') {
+    if (name === 'mulhw' || name === 'mulhwu') {
       return this.emitMulh(insn, name);
     }
+    if (name === 'mulhd' || name === 'mulhdu') {
+      // The high half of the 128-bit product: the local mul_high helper
+      // builds it (WebAssembly has no 128-bit multiply).
+      const out = [
+        ...O.global_get(RA), ...O.global_get(RB),
+        ...O.i32_const(name === 'mulhd' ? 1 : 0),
+        ...O.call(this.lifter.mulHighIndex),
+        ...O.global_set(RT),
+      ];
+      out.push(...this.cr0FromRT(insn, true));
+      return out;
+    }
     if (name === 'divw' || name === 'divwu' || name === 'divd' || name === 'divdu') return this.emitDiv(insn, name);
+    if (name === 'neg') return this.emitNeg(insn);
+    if (name === 'cntlzw') return this.emitCntlzw(insn);
+    if (name === 'mfcr') return this.emitMfcr(insn);
+    if (name === 'mtcrf') return this.emitMtcrf(insn);
+    if (name === 'mcrf') return this.emitMcrf(insn);
+    if (name === 'mcrxr') return this.emitMcrxr(insn);
+    // Cache management instructions are hints: the emulator keeps a
+    // single coherent view of guest memory and has no cache to
+    // invalidate and no prefetcher to steer, so none of them changes an
+    // architecturally visible result. They still have to be accepted,
+    // otherwise a guest that prefetches its data traps.
+    if (name === 'dcbf' || name === 'dcbst' || name === 'dcbt' || name === 'dcbtst' || name === 'icbi') return [];
+    // dcbz does have an architecturally visible effect: it zeroes the
+    // cache block at the effective address.
+    if (name === 'dcbz') return this.emitDcbz(insn);
+    // eciwx writes to the external control interface. The Xbox 360 has
+    // no ECI bus, so there is nothing to write to; the instruction is
+    // accepted and dropped (QEMU does the same on a machine without an
+    // ECI device).
+    if (name === 'eciwx') return [];
 
     // ===== SPRs =====
     if (name === 'mtspr') {
@@ -1019,18 +1165,31 @@ Object.assign(FragmentCompiler.prototype, {
     if (name === 'lwz' || name === 'lwzu') return this.emitLoad(insn, 'none', 4, RT);
     if (name === 'lwa') return this.emitLoad(insn, 's32', 4, RT);
     if (name === 'ld' || name === 'ldu') return this.emitLoad(insn, 'none', 8, RT);
-    if (name === 'lwzx' || name === 'lbzx' || name === 'lhzx' || name === 'lwax' || name === 'ldx') {
-      const size = { lwzx: 4, lbzx: 1, lhzx: 2, lwax: 4, ldx: 8 }[name];
-      const signed = name === 'lwax' ? 's32' : 'none';
+    if (name === 'lwzx' || name === 'lbzx' || name === 'lhzx' || name === 'lhax' || name === 'lwax' || name === 'ldx' ||
+        name === 'lwzux' || name === 'lbzux' || name === 'lhzux' || name === 'lhaux' || name === 'lwaux' ||
+        name === 'ldux') {
+      // The indexed forms take their effective address from RA+RB; the
+      // "update" forms (the 'ux' suffix) additionally write the effective
+      // address back into RA.
+      const size = { lwzx: 4, lbzx: 1, lhzx: 2, lhax: 2, lwax: 4, ldx: 8,
+                     lwzux: 4, lbzux: 1, lhzux: 2, lhaux: 2, lwaux: 4, ldux: 8 }[name];
+      const signed = (name === 'lwax' || name === 'lwaux') ? 's32'
+        : (name === 'lhax' || name === 'lhaux') ? 's16' : 'none';
       return this.emitLoad(insn, signed, size, RT);
     }
     // lwarx: load a word and reserve the addressed location. The word is
     // sign-extended; the reservation is held until the matching stwcx.
     if (name === 'lwarx') return this.emitLoadReserve(insn, 4, RT);
+    // ldarx: the 64-bit load-and-reserve. The doubleword is loaded
+    // unaltered and the addressed location is reserved for the matching
+    // stdcx.
+    if (name === 'ldarx') return this.emitLoadReserve(insn, 8, RT);
     // ===== stores =====
     // stwcx.: store a word and clear the reservation. The store only
     // happens while the reservation still covers the addressed word.
     if (name === 'stwcx.') return this.emitStoreConditional(insn, 4, RT);
+    // stdcx.: the 64-bit store-conditional, the partner of ldarx.
+    if (name === 'stdcx.') return this.emitStoreConditional(insn, 8, RT);
     if (name === 'stb' || name === 'stbu') return this.emitStore(insn, 1, RT);
     if (name === 'sth' || name === 'sthu') return this.emitStore(insn, 2, RT);
     if (name === 'stw' || name === 'stwu') return this.emitStore(insn, 4, RT);
@@ -1047,8 +1206,10 @@ Object.assign(FragmentCompiler.prototype, {
       }
       return ops;
     }
-    if (name === 'stbx' || name === 'sthx' || name === 'stwx' || name === 'stdx') {
-      const size = { stbx: 1, sthx: 2, stwx: 4, stdx: 8 }[name];
+    if (name === 'stbx' || name === 'sthx' || name === 'stwx' || name === 'stdx' ||
+        name === 'stbux' || name === 'sthux' || name === 'stwux' || name === 'stdux') {
+      const size = { stbx: 1, sthx: 2, stwx: 4, stdx: 8,
+                     stbux: 1, sthux: 2, stwux: 4, stdux: 8 }[name];
       return this.emitStore(insn, size, RT);
     }
 
@@ -1065,6 +1226,16 @@ Object.assign(FragmentCompiler.prototype, {
     if (name === 'lfs' || name === 'lfsu') return this.emitFpLoad(insn, 4);
     if (name === 'stfd' || name === 'stfdu') return this.emitFpStore(insn, 8);
     if (name === 'stfs' || name === 'stfsu') return this.emitFpStore(insn, 4);
+    // The indexed floating-point forms (lfsx/lfdx and their update
+    // variants) take their effective address from RA+RB.
+    if (name === 'lfsx' || name === 'lfsux') return this.emitFpLoad(insn, 4);
+    if (name === 'lfdx' || name === 'lfdux') return this.emitFpLoad(insn, 8);
+    if (name === 'stfsx' || name === 'stfsux') return this.emitFpStore(insn, 4);
+    if (name === 'stfdx' || name === 'stfdux') return this.emitFpStore(insn, 8);
+    // stfiwx: store the single-precision value of FRB to the effective
+    // address. The FPR holds a double, so the value is rounded to single
+    // precision before it is written as four bytes.
+    if (name === 'stfiwx') return this.emitFpStoreWord(insn);
     if (name === 'fmr') return [...O.global_get(32 + insn.FRB), ...O.global_set(32 + insn.FRT)];
     if (name === 'fneg') return [...O.global_get(32 + insn.FRB), O.f64_neg, ...O.global_set(32 + insn.FRT)];
     if (name === 'fabs') return [...O.global_get(32 + insn.FRB), O.f64_abs, ...O.global_set(32 + insn.FRT)];
@@ -1198,9 +1369,213 @@ Object.assign(FragmentCompiler.prototype, {
     return [...O.global_get(insn.RT), O.i32_wrap_i64, ...O.local_set(L_T32B), ...this.lifter.cr0FromI32Local()];
   },
 
+  /**
+   * neg: RT ← ¬RA + 1 (the full 64-bit two's-complement negate).
+   *
+   * The 64-bit form of the instruction (LLVM's NEG8) negates all 64 bits;
+   * the result of negating 0 is 0 and negating the most negative value
+   * wraps to itself.
+   */
+  emitNeg(insn) {
+    const RT = insn.RT, RA = insn.RA;
+    const out = [
+      ...O.global_get(RA), ...O.i64_const(-1n), O.i64_xor, ...O.i64_const(1n), O.i64_add,
+      ...O.global_set(RT),
+    ];
+    out.push(...this.cr0FromRT(insn, true));
+    return out;
+  },
+
+  /**
+   * cntlzw: RT ← the number of leading zeros in the low 32 bits of RA.
+   *
+   * The 64-bit form counts the zeros of the low word only (LLVM's
+   * CNTLZW8); the result is zero-extended into the 64-bit register.
+   */
+  emitCntlzw(insn) {
+    const RT = insn.RT, RA = insn.RA;
+    // cntlzw writes into the rA field and reads its source from the rS
+    // field (LLVM's XForm_11r, binutils' {RA, RS} operand list).
+    // i32.clz counts the leading zeros of a 32-bit value; the zero case is
+    // defined as 32, which is what the instruction wants.
+    const out = [
+      ...O.global_get(RT), O.i32_wrap_i64, O.i32_clz,
+      O.i64_extend_i32_u, ...O.global_set(RA),
+    ];
+    out.push(...this.cr0FromRT({ ...insn, RT: RA }, false));
+    return out;
+  },
+
+  /**
+   * mfcr: copy the condition register into RT.
+   *
+   * The CR is a packed 32-bit register — CR0 in bits 31:28 down to CR7 in
+   * bits 3:0 — and mfcr copies it into the *low* half of the target
+   * register, zero-extending it into the 64-bit GPR (QEMU's gen_mfcr
+   * deposits the packed CR into RT[31:0] and clears RT[63:32]).
+   */
+  emitMfcr(insn) {
+    const RT = insn.RT;
+    return [
+      ...O.global_get(G.CR), O.i64_extend_i32_u, ...O.global_set(RT),
+    ];
+  },
+
+  /**
+   * mtcrf fxm, rS: copy the CR fields selected by the FXM mask out of rS.
+   *
+   * The mask is numbered from the most significant bit: FXM bit 7 selects
+   * CR0, bit 6 selects CR1 and so on down to bit 0 for CR7 (QEMU's
+   * trans_MTCRF writes cpu_crf[7 - crn], and the IBM "PowerPC 600 series"
+   * notes spell out the same thing: the mask 128 copies the top four bits
+   * of rS into CR0).
+   *
+   * The four bits of a field travel together: the source field sits at
+   * the same bit positions in rS as the destination field sits in the CR
+   * (CR field n occupies bits 28-4n to 31-4n, with LT in bit 3, GT in
+   * bit 2, EQ in bit 1 and SO in bit 0).
+   */
+  emitMtcrf(insn) {
+    const RS = insn.RT;              // the source GPR is in the rS field
+    const out = [];
+    const fxm = insn.FXM ?? 0xff;
+    for (let field = 0; field < 8; field++) {
+      if (!((fxm >> (7 - field)) & 1)) continue;
+      const shift = 28 - field * 4;
+      const mask = (0x0f << shift) >>> 0;
+      out.push(
+        // CR = (CR & ~mask) | ((rS >> shift) & 0xf) << shift
+        ...O.global_get(G.CR), ...O.i32_const((~mask) >>> 0), O.i32_and,
+        ...O.global_get(RS), O.i32_wrap_i64, ...O.i32_const(shift), O.i32_shr_u,
+        ...O.i32_const(0x0f), O.i32_and, ...O.i32_const(shift), O.i32_shl,
+        O.i32_or, ...O.global_set(G.CR),
+      );
+    }
+    return out;
+  },
+
+  /**
+   * mcrf crfD, crfS: copy CR field crfS into CR field crfD.
+   */
+  emitMcrf(insn) {
+    const dst = insn.CRFD ?? 0, src = insn.CRFS ?? 0;
+    const dstShift = 28 - dst * 4, srcShift = 28 - src * 4;
+    const dstMask = (0x0f << dstShift) >>> 0;
+    return [
+      ...O.global_get(G.CR), ...O.i32_const((~dstMask) >>> 0), O.i32_and,
+      ...O.global_get(G.CR), ...O.i32_const(srcShift), O.i32_shr_u,
+      ...O.i32_const(0x0f), O.i32_and, ...O.i32_const(dstShift), O.i32_shl,
+      O.i32_or, ...O.global_set(G.CR),
+    ];
+  },
+
+  /**
+   * mcrxr: copy the XER summary bits into the CR field BF and clear them.
+   *
+   * QEMU's gen_mcrxr deposits the top four bits of the XER into the CR
+   * field: XER[SO] (bit 31) lands in the field's bit 3, XER[OV] (bit 30)
+   * in bit 2 and XER[CA] (bit 29) in bit 1, while the field's bit 0 (the
+   * SO position) is cleared. The XER's own SO, OV and CA bits are cleared
+   * afterwards.
+   */
+  emitMcrxr(insn) {
+    const BF = insn.CRFD;
+    // The CR field value is (XER >> 28) & 0xe: XER[SO] (bit 31) lands in
+    // the field's bit 3, XER[OV] (bit 30) in bit 2 and XER[CA] (bit 29) in
+    // bit 1, while the field's bit 0 (the SO position) is always clear.
+    // QEMU's gen_mcrxr builds the field from the three summary bits and
+    // never touches the reserved bit, so the mask drops it.
+    const field = [
+      ...O.global_get(G.XER), ...O.i32_const(28), O.i32_shr_u, ...O.i32_const(0xe), O.i32_and,
+    ];
+    // Store it into the field and clear the XER's summary bits.
+    const shift = 28 - BF * 4;
+    const mask = (0x0f << shift) >>> 0;
+    const out = [
+      ...field, ...O.i32_const(shift), O.i32_shl,
+      ...O.global_get(G.CR), ...O.i32_const((~mask) >>> 0), O.i32_and, O.i32_or,
+      ...O.global_set(G.CR),
+      // XER[SO] (bit 31), XER[OV] (bit 30) and XER[CA] (bit 29) are
+      // cleared; the rest of the XER is left alone.
+      ...O.global_get(G.XER), ...O.i32_const(0x1fffffff), O.i32_and, ...O.global_set(G.XER),
+    ];
+    return out;
+  },
+
+  /**
+   * dcbz: zero the cache block at the effective address RA+RB.
+   *
+   * The instruction has no rT field (binutils' XRT_MASK). QEMU's
+   * dcbz_common aligns the address down to the data cache line, drops a
+   * reservation that lives in that line and zeroes the whole line; the
+   * recompiler does the same, minus the cache.
+   */
+  emitDcbz(insn) {
+    const L = this.lifter;
+    const out = [...this.eaX(insn), ...O.local_set(L_T64)];
+    // Align the address down to the cache line.
+    out.push(
+      ...O.local_get(L_T64), ...O.i64_const(-BigInt(DCBZ_LINE)), O.i64_and,
+      ...O.local_set(L_T64),
+    );
+    // A reservation that lives in the zeroed block is dropped.
+    out.push(
+      ...O.global_get(G.RESERV), ...O.i32_const(~(DCBZ_LINE - 1)), O.i32_and,
+      ...O.local_get(L_T64), O.i32_wrap_i64, ...O.i32_const(~(DCBZ_LINE - 1)), O.i32_and,
+      O.i32_eq, ...O.if_(T_VOID),
+      ...O.i32_const(-1), ...O.global_set(G.RESERV),
+      O.end,
+    );
+    // Zero the block in the flat arena.
+    out.push(...O.local_get(L_T64), ...L.addrMem(), ...O.local_set(L_T32));
+    for (let off = 0; off < DCBZ_LINE; off += 8) {
+      out.push(...O.local_get(L_T32), ...O.i64_const(0n), ...O.i64_store(3, off));
+    }
+    return out;
+  },
+
+  /**
+   * stfiwx: store the single-precision value of an FPR to the effective
+   * address RA+RB as four bytes.
+   *
+   * The source FPR is the one named by the rT field (binutils' FRS), the
+   * FPR holds a double, so the value is rounded to single precision before
+   * it is written, and the four bytes go out in big-endian order like
+   * every other guest store. The address is routed through the MMIO and
+   * the GPU aperture first, exactly like the other stores.
+   */
+  emitFpStoreWord(insn) {
+    const L = this.lifter;
+    const FRS = insn.FRS ?? insn.RT;
+    const out = [...this.eaX(insn), ...O.local_set(L_T64)];
+    // The value: the FPR's double rounded to single precision, swapped
+    // into big-endian order.
+    out.push(
+      ...O.global_get(32 + FRS), O.f32_demote_f64, O.i32_reinterpret_f32,
+      ...O.local_set(L_T32), ...this.bswap32Seq(), ...O.local_get(L_T32),
+      O.i64_extend_i32_u, ...O.local_set(L_T64B),
+    );
+    out.push(...this.mmioAddrCheck(), ...O.if_(T_VOID));
+    out.push(...O.local_get(L_T64), ...O.local_get(L_T64B), ...O.i32_const(4), ...O.call(L.imMMIO_STORE));
+    out.push(O.else);
+    out.push(...this.gpuMmioAddrCheck(), ...O.if_(T_VOID));
+    out.push(...O.local_get(L_T64), ...O.local_get(L_T64B), ...O.i32_const(4), ...O.call(L.imGPU_MMIO_STORE));
+    out.push(O.else);
+    out.push(...O.local_get(L_T64), ...L.addrMem());
+    out.push(...O.local_get(L_T64B), O.i32_wrap_i64, ...O.i32_store(0, 0));
+    out.push(O.end); // flat-memory else
+    out.push(O.end); // gpu-aperture else
+    return out;
+  },
+
   emitLogic(insn, name) {
     const RT = insn.RT, RA = insn.RA, RB = insn.RB;
-    const out = [...O.global_get(RA)];
+    // The logical family writes its result into the rA field (bits 16-20)
+    // and reads its first source from the rS field (bits 21-25): binutils'
+    // operand lists for and/andc/or/nor/xor/eqv are {RA, RS, RB} and
+    // LLVM's XForm_6r has the same layout (the arithmetic family — add,
+    // subf, mulhw, ... — is the other way round and writes the rT field).
+    const out = [...O.global_get(RT)];
     switch (name) {
       case 'and': out.push(...O.global_get(RB), O.i64_and); break;
       case 'or': out.push(...O.global_get(RB), O.i64_or); break;
@@ -1209,40 +1584,113 @@ Object.assign(FragmentCompiler.prototype, {
       case 'andc': out.push(...O.global_get(RB), ...O.i64_const(-1n), O.i64_xor, O.i64_and); break;
       case 'eqv': out.push(...O.global_get(RB), O.i64_xor, ...O.i64_const(-1n), O.i64_xor); break;
     }
-    out.push(...O.global_set(RT));
-    if (insn.Rc) { out.push(...O.global_get(RT), ...O.local_set(L_T64B), ...this.lifter.cr0FromI64Local()); }
+    out.push(...O.global_set(RA));
+    if (insn.Rc) { out.push(...O.global_get(RA), ...O.local_set(L_T64B), ...this.lifter.cr0FromI64Local()); }
     return out;
   },
 
   emitShift(insn, name) {
     const RT = insn.RT, RA = insn.RA, RB = insn.RB;
+    // The shift and rotate family puts the *destination* in the rA field
+    // (bits 16-20) and the source in the rS field (bits 21-25): binutils'
+    // operand lists for slw/sraw/srawi/srw/sld and for rlwinm/slwi/srwi
+    // all start with RA, while the arithmetic family (add, subf, mulhd,
+    // ...) starts with RT.
+    const src = insn.RS ?? RT;
     let out;
     switch (name) {
       case 'slwi': // M-form: dest is the rA field (decoder RA), source the rS field
-        out = [...O.global_get(insn.RS ?? RA), O.i32_wrap_i64, ...O.i32_const(insn.SH), O.i32_shl, O.i64_extend_i32_u, ...O.global_set(RA)]; break;
+        out = [...O.global_get(src), O.i32_wrap_i64, ...O.i32_const(insn.SH), O.i32_shl, O.i64_extend_i32_u, ...O.global_set(RA)]; break;
       case 'slw':
-        out = [...O.global_get(RA), O.i32_wrap_i64, ...O.global_get(RB), O.i32_wrap_i64, ...O.i32_const(31), O.i32_and, O.i32_shl, O.i64_extend_i32_u, ...O.global_set(RT)]; break;
+        out = [...O.global_get(src), O.i32_wrap_i64, ...O.global_get(RB), O.i32_wrap_i64, ...O.i32_const(31), O.i32_and, O.i32_shl, O.i64_extend_i32_u, ...O.global_set(RA)]; break;
       case 'sld':
-        out = [...O.global_get(RA), ...O.global_get(RB), ...O.i64_const(63n), O.i64_and, O.i64_shl, ...O.global_set(RT)]; break;
+        out = [...O.global_get(src), ...O.global_get(RB), ...O.i64_const(63n), O.i64_and, O.i64_shl, ...O.global_set(RA)]; break;
       case 'srwi': // M-form: dest is the rA field, source the rS field
         // srwi RA,RS,n = rlwinm RA,RS,32-n,0,n -> a logical right shift by n.
-        out = [...O.global_get(insn.RS ?? RA), O.i32_wrap_i64, ...O.i32_const(32 - insn.SH), O.i32_shr_u, O.i64_extend_i32_u, ...O.global_set(RA)]; break;
+        out = [...O.global_get(src), O.i32_wrap_i64, ...O.i32_const(32 - insn.SH), O.i32_shr_u, O.i64_extend_i32_u, ...O.global_set(RA)]; break;
       case 'srw':
-        out = [...O.global_get(RA), O.i32_wrap_i64, ...O.global_get(RB), O.i32_wrap_i64, ...O.i32_const(31), O.i32_and, O.i32_shr_u, O.i64_extend_i32_u, ...O.global_set(RT)]; break;
+        out = [...O.global_get(src), O.i32_wrap_i64, ...O.global_get(RB), O.i32_wrap_i64, ...O.i32_const(31), O.i32_and, O.i32_shr_u, O.i64_extend_i32_u, ...O.global_set(RA)]; break;
       case 'sraw':
-        out = [...O.global_get(RA), O.i32_wrap_i64, ...O.global_get(RB), O.i32_wrap_i64, ...O.i32_const(31), O.i32_and, O.i32_shr_s, O.i64_extend_i32_s, ...O.global_set(RT)]; break;
+        // sraw is a 32-bit arithmetic shift: the shift count is the low
+        // five bits of rB and the result is sign-extended into the 64-bit
+        // register.
+        out = [...O.global_get(src), O.i32_wrap_i64, ...O.global_get(RB), O.i32_wrap_i64, ...O.i32_const(31), O.i32_and, O.i32_shr_s, O.i64_extend_i32_s, ...O.global_set(RA)];
+        out.push(...this.emitShiftCarry32(insn, [...O.global_get(RB), O.i32_wrap_i64, ...O.i32_const(31), O.i32_and]));
+        break;
       case 'srawi':
-        out = [...O.global_get(RA), O.i32_wrap_i64, ...O.i32_const(insn.RB & 31), O.i32_shr_s, O.i64_extend_i32_s, ...O.global_set(RT)]; break;
-      case 'sradi': { // MD-form: dest is the rA field, source the rS field
-        const sh = ((insn.word & 1) ? 32 : 0) | insn.RB; // bit 0 = sh32
-        out = [...O.global_get(insn.RS ?? RT), ...O.i64_const(BigInt(sh)), O.i64_shr_s, ...O.global_set(RA)]; break;
+        out = [...O.global_get(src), O.i32_wrap_i64, ...O.i32_const(insn.RB & 31), O.i32_shr_s, O.i64_extend_i32_s, ...O.global_set(RA)];
+        out.push(...this.emitShiftCarry32(insn, [...O.i32_const(insn.RB & 31)]));
+        break;
+      case 'sradi': {
+        // sradi is an XS-form: the destination is the rA field, the source
+        // the rS field, and the six bit shift amount is split over two
+        // places - SH[4:0] in bits 11-15 and SH[5] in bit 1 (binutils'
+        // extract_sh6). Rc is bit 0 and must not be mistaken for SH[5].
+        const sh = insn.SH ?? 0;
+        out = [...O.global_get(src), ...O.i64_const(BigInt(sh)), O.i64_shr_s, ...O.global_set(RA)];
+        out.push(...this.emitShiftCarry64(insn, sh));
+        break;
       }
       default: out = [];
     }
     const is64 = name === 'sld' || name === 'sradi';
-    const mForm = name === 'slwi' || name === 'srwi' || name === 'sradi';
-    out = [...out, ...this.cr0FromRT(mForm ? { ...insn, RT: insn.RA } : insn, is64)];
+    // Every shift writes its result into the rA field, so CR0 is taken
+    // from there.
+    out = [...out, ...this.cr0FromRT({ ...insn, RT: insn.RA }, is64)];
     return out;
+  },
+
+  /**
+   * Write a carry value into XER[CA] (bit 29 of the 32-bit XER global).
+   * @param caOps i32 operations producing 0 or 1
+   */
+  setXerCarry(caOps) {
+    return [
+      ...O.global_get(G.XER), O.i32_const(~0x20000000 >>> 0), O.i32_and,
+      ...caOps, O.i32_const(29), O.i32_shl, O.i32_or, ...O.global_set(G.XER),
+    ];
+  },
+
+  /**
+   * XER[CA] for the 32-bit arithmetic shifts (sraw / srawi).
+   *
+   * The architecture sets CA when the source is negative and at least one
+   * "1" bit is shifted out; a shift of zero clears it. (The PowerPC 601
+   * manual and the Xilinx PowerPC Reference Guide state the same rule:
+   * CA <- sign AND (the shifted out bits are not all zero).)
+   *
+   * @param countOps i32 operations producing the shift amount
+   */
+  emitShiftCarry32(insn, countOps) {
+    const src = insn.RS ?? insn.RT;      // the source is in the rS field
+    const src32 = [...O.global_get(src), O.i32_wrap_i64];
+    // The mask of the bits that leave the register: (1 << n) - 1.
+    const mask = [...O.i32_const(1), ...countOps, O.i32_shl, ...O.i32_const(1), O.i32_sub];
+    return this.setXerCarry([
+      ...src32, ...O.i32_const(31), O.i32_shr_s,                       // the sign bit
+      ...src32, ...mask, O.i32_and, O.i32_eqz, O.i32_eqz,               // 1 if a "1" bit was shifted out
+      O.i32_and,
+    ]);
+  },
+
+  /**
+   * XER[CA] for sradi - the 64-bit arithmetic shift, with the same rule as
+   * the 32-bit shifts.
+   *
+   * QEMU's trans_SRADI derives the carry from the low `n` bits of the
+   * source and the source's sign bit — bit 63 for the 64-bit form — and
+   * clears CA outright when the shift count is zero.
+   *
+   * @param n the shift amount (0..63)
+   */
+  emitShiftCarry64(insn, n) {
+    const src = insn.RS ?? insn.RT;
+    const mask = n <= 0 ? 0n : (1n << BigInt(n)) - 1n;
+    return this.setXerCarry([
+      ...O.global_get(src), ...O.i64_const(63n), O.i64_shr_s, O.i32_wrap_i64,   // the sign bit (63)
+      ...O.global_get(src), ...O.i64_const(mask), O.i64_and, O.i64_eqz, O.i32_eqz,
+      O.i32_and,
+    ]);
   },
 
   emitRlwinm(insn) {
@@ -1338,11 +1786,6 @@ Object.assign(FragmentCompiler.prototype, {
 
   emitMulh(insn, name) {
     const RT = insn.RT, RA = insn.RA, RB = insn.RB;
-    if (name === 'mulhd' || name === 'mulhdu') {
-      // 128-bit product high half — needs splitting; not supported yet (loud at compile time).
-      this.lifter.stats.unimpl++;
-      return [...O.i64_const(BigInt(insn.address)), ...O.i32_const(-3), ...O.call(this.lifter.imUNIMPL), O.unreachable];
-    }
     const signed = name === 'mulhw';
     const ext = signed ? O.i64_extend_i32_s : O.i64_extend_i32_u;
     const out = [
@@ -1582,7 +2025,9 @@ export function recompileImage(arena, entry, opts = {}) {
   // Pre-assign wasm function indices: imports 0..6, store_ctx at 7, then one per fragment (sorted).
   const sorted = [...L.fragments.keys()].sort((a, b) => a - b);
   const fnIndex = new Map();
-  const localBase = L.b.imports.length + 1; // store_ctx helper occupies the first local slot
+  // The two local helpers (store_ctx and mul_high) occupy the first two
+  // local function slots; the fragments follow them.
+  const localBase = L.b.imports.length + 2;
   sorted.forEach((addr, i) => fnIndex.set(addr, localBase + i));
 
   // Cut addresses: next fragment's start (or null) for fallthrough calls.
@@ -1607,9 +2052,10 @@ export function recompileImage(arena, entry, opts = {}) {
     codeBodies.push({ addr, ops: fc.emit(L.b) });
   }
   // Splice bodies in creation order (functions were created in sorted order),
-  // with the store_ctx helper body first (it was registered as the first local function).
+  // with the two local helper bodies first (store_ctx and mul_high were
+  // registered as the first local functions).
   codeBodies.sort((a, b) => fnIndex.get(a.addr) - fnIndex.get(b.addr));
-  L.b.funcBodies = [[...buildStoreCtxOps(), O.end]];
+  L.b.funcBodies = [[...buildStoreCtxOps(), O.end], [...buildMulHighOps(), O.end]];
   for (const { ops } of codeBodies) L.b.funcBodies.push([...flattenOps(ops), O.end]);
 
   // Exports: memory + one fn per fragment + the r3 GPR (the HLE host writes

@@ -42,6 +42,30 @@ function parseFpRegister(token) {
   throw new Error(`bad FP register: '${token}' (expected f0..f31)`);
 }
 
+/**
+ * A condition-register *field* — cr0 .. cr7 — as the IBM AIX Assembler
+ * Language Reference spells it. The field number selects one of the eight
+ * four-bit fields of the CR (field n occupies bits 28-4n to 31-4n); it is
+ * not a GPR, so it is parsed separately from parseRegister().
+ */
+function parseCrField(token) {
+  const m = /^cr([0-7])$/.exec(token);
+  if (m) return Number(m[1]);
+  throw new Error(`bad CR field: '${token}' (expected cr0..cr7)`);
+}
+
+/**
+ * The mnemonics that take one or more condition-register fields as
+ * operands. Only these accept the `cr0`..`cr7` spelling, so a symbol that
+ * happens to be called `cr3` still resolves elsewhere.
+ */
+const CR_FIELD_MNEMONICS = new Set([
+  'mcrf', 'mcrxr', 'mfocrf', 'mtocrf',
+  'fcmpu', 'fcmpo',
+  'cmpw', 'cmpd', 'cmplw', 'cmpld',
+  'cmpwi', 'cmpdi', 'cmplwi', 'cmpldi',
+]);
+
 function parseImmediate(token, symbols) {
   if (/^-?0x[0-9a-fA-F]+$/.test(token)) return parseInt(token, 16);
   if (/^-?\d+$/.test(token)) return parseInt(token, 10);
@@ -79,17 +103,70 @@ function buildEncoders() {
   enc.xoris = ([ra, rs, imm]) => (27 << 26) | (rs << 21) | (ra << 16) | (imm & 0xffff);
   enc.andi = ([ra, rs, imm]) => (28 << 26) | (rs << 21) | (ra << 16) | (imm & 0xffff);
   enc.andis = ([ra, rs, imm]) => (29 << 26) | (rs << 21) | (ra << 16) | (imm & 0xffff);
+  // andi./andis. are the record spellings of the same encodings: the
+  // D-form logical instructions have no Rc bit, so the hardware always
+  // updates CR0 for opcodes 28 and 29 (QEMU's decode names them ANDI_
+  // and ANDIS_ and its do_addi_ calls gen_set_Rc0 unconditionally).
+  enc['andi.'] = enc.andi;
+  enc['andis.'] = enc.andis;
   // Arithmetic X-form: destination RT at field0.
   const x = (xo) => ([rs, ra, rb = 0]) =>
     (31 << 26) | (rs << 21) | (ra << 16) | (rb << 11) | (xo << 1);
+  // The two-operand forms (addze/addme/subfze/subfme) have no rB field.
+  const x2 = (xo) => ([rt, ra]) => (31 << 26) | (rt << 21) | (ra << 16) | (xo << 1);
   enc.add = x(266); enc.subf = x(40); enc.mullw = x(235);
+  // The carry family: addc/adde/subfc/subfe take an rB, the "zero" and
+  // "minus one" variants do not (binutils' XO(31,...) forms).
+  enc.addc = x(10); enc.adde = x(138);
+  enc.subfc = x(8); enc.subfe = x(136);
+  enc.addze = x2(202); enc.addme = x2(234);
+  enc.subfze = x2(200); enc.subfme = x2(232);
   enc.divw = x(491); enc.divwu = x(459);
   // Logical X-form: destination RA at field1; sources RS (field0) and RB.
   const xlogic = (xo) => ([ra, rs, rb = 0]) =>
     (31 << 26) | (rs << 21) | (ra << 16) | (rb << 11) | (xo << 1);
   enc.xor = xlogic(316); enc.and = xlogic(28); enc.or = xlogic(444); enc.nor = xlogic(124);
+  enc.andc = xlogic(60); enc.eqv = xlogic(284);
+  // not rA,rS = nor rA,rS,rS
+  enc.not = ([ra, rs]) => xlogic(124)([ra, rs, rs]);
+  // The shift family writes into the rA field and reads its source from
+  // the rS field, like the logical family (binutils' {RA, RS, RB} operand
+  // lists; LLVM's XForm_6r).
+  enc.slw = xlogic(24); enc.srw = xlogic(536); enc.sraw = xlogic(792); enc.sld = xlogic(27);
+  // srawi rA,rS,SH — the shift amount sits in the rB field.
+  enc.srawi = ([ra, rs, sh]) => (31 << 26) | (rs << 21) | (ra << 16) | ((sh & 31) << 11) | (824 << 1);
+  // The count and extend families: rA = f(rS).
+  enc.cntlzw = ([ra, rs]) => (31 << 26) | (rs << 21) | (ra << 16) | (26 << 1);
+  enc.extsb = ([ra, rs]) => (31 << 26) | (rs << 21) | (ra << 16) | (954 << 1);
+  enc.extsh = ([ra, rs]) => (31 << 26) | (rs << 21) | (ra << 16) | (922 << 1);
+  enc.extsw = ([ra, rs]) => (31 << 26) | (rs << 21) | (ra << 16) | (986 << 1);
+  // sradi is an XS-form: the nine bit extended opcode lives in bits 2-10,
+  // SH[4:0] in bits 11-15 and SH[5] in bit 1.
+  enc.sradi = ([ra, rs, sh]) =>
+    (31 << 26) | (rs << 21) | (ra << 16) | ((sh & 31) << 11) | (413 << 2) | (((sh >> 5) & 1) << 1);
+  // The multiply and divide family (the destination is the rT field).
+  enc.mulhd = x(73); enc.mulhdu = x(9);
+  enc.mulhw = x(75); enc.mulhwu = x(11);
+  enc.mulld = x(233);
+  enc.divd = x(489); enc.divdu = x(457);
+  // neg is an arithmetic instruction: the destination is the rT field.
   enc.neg = ([rt, ra]) => (31 << 26) | (rt << 21) | (ra << 16) | (104 << 1);
-  enc.mr = ([rd, rs]) => (31 << 26) | (rd << 21) | (rs << 16) | (rs << 11) | (444 << 1);
+  // mr rA,rS = or rA,rS,rS — a logical instruction, so the destination
+  // goes into the rA field.
+  enc.mr = ([rd, rs]) => (31 << 26) | (rs << 21) | (rd << 16) | (rs << 11) | (444 << 1);
+  // The condition-register family.
+  //   mfcr rT        — copy the CR into rT (XFX form, XO 19, bit 20 clear).
+  //   mtcrf fxm,rS   — copy the CR fields selected by fxm out of rS.
+  //   mcrf crfD,crfS — copy CR field crfS into CR field crfD (XL form).
+  //   mcrxr bf       — move the XER summary bits into CR field bf.
+  enc.mfcr = ([rt]) => (31 << 26) | (rt << 21) | (19 << 1);
+  enc.mtcrf = ([fxm, rs]) => (31 << 26) | (rs << 21) | ((fxm & 0xff) << 12) | (144 << 1);
+  enc.mcrf = ([crfd, crfs]) => (19 << 26) | ((crfd & 7) << 23) | ((crfs & 7) << 18);
+  enc.mcrxr = ([bf]) => (31 << 26) | ((bf & 7) << 23) | (512 << 1);
+  // dcbz has no rT field; eciwx stores a GPR to the external control
+  // interface.
+  enc.dcbz = ([ra, rb]) => (31 << 26) | (ra << 16) | (rb << 11) | (1014 << 1);
+  enc.eciwx = ([rt, ra, rb]) => (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (310 << 1);
   enc.nop = () => (24 << 26); // ori r0, r0, 0
   enc.mulli = ([rt, ra, imm]) => (7 << 26) | (rt << 21) | (ra << 16) | (imm & 0xffff);
   // Loads / stores. The D-form opcodes follow the IBM AIX Assembler
@@ -219,16 +296,37 @@ function buildEncoders() {
   const rldMDS = (xo) => ([rd, rs, rb, mask]) =>
     (30 << 26) | (rs << 21) | (rd << 16) | (rb << 11) | ((mask & 0x3f) << 5) | (xo << 1);
   enc.rldcl = rldMDS(8); enc.rldcr = rldMDS(9);
-  // Indexed loads X-form (XO in bits 11..15, destination RT at field0).
-  enc.lwzx = ([rt, ra, rb]) => (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (23 << 1);
-  // lwarx: load word and reserve. The base encoding 0x7c000028 gives the
-  // extended opcode 20 (see the Linux kernel's ppc-opcode.h).
-  enc.lwarx = ([rt, ra, rb]) => (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (20 << 1);
+  // Indexed loads and stores (X-form): the destination / data register is
+  // in the rT field and the effective address is rA + rB.
+  const xidx = (xo) => ([rt, ra, rb]) =>
+    (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (xo << 1);
+  enc.lbzx = xidx(87); enc.lhzx = xidx(279); enc.lhax = xidx(343);
+  enc.lwax = xidx(341); enc.lwzx = xidx(23); enc.ldx = xidx(21);
+  // lwarx/ldarx: load and reserve. The base encodings 0x7c000028 and
+  // 0x7c0000a8 give the extended opcodes 20 and 84 (see the Linux
+  // kernel's ppc-opcode.h).
+  enc.lwarx = xidx(20); enc.ldarx = xidx(84);
+  // The "update" indexed forms write the effective address back into rA.
+  enc.lbzux = xidx(119); enc.lhzux = xidx(311); enc.lhaux = xidx(375);
+  enc.lwzux = xidx(55); enc.lwaux = xidx(373); enc.ldux = xidx(53);
+  enc.stbx = xidx(215); enc.sthx = xidx(407); enc.stwx = xidx(151); enc.stdx = xidx(149);
+  enc.stbux = xidx(247); enc.sthux = xidx(439); enc.stwux = xidx(183); enc.stdux = xidx(181);
   // stwcx.: store word and clear exclusive. XO 150 with Rc=1 — the partner
   // of lwarx; the store only happens while the reservation still holds.
   enc['stwcx.'] = ([rs, ra, rb]) => (31 << 26) | (rs << 21) | (ra << 16) | (rb << 11) | (150 << 1) | 1;
-  enc.lbzx = ([rt, ra, rb]) => (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (87 << 1);
-  enc.lhzx = ([rt, ra, rb]) => (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (279 << 1);
+  // stdcx.: the 64-bit partner of ldarx — XO 214 with Rc=1.
+  enc['stdcx.'] = ([rs, ra, rb]) => (31 << 26) | (rs << 21) | (ra << 16) | (rb << 11) | (214 << 1) | 1;
+  // Indexed floating-point loads and stores: the FPR is in the rT field.
+  const fpIdx = (xo) => ([frt, ra, rb]) =>
+    (31 << 26) | (frt.fp << 21) | (ra << 16) | (rb << 11) | (xo << 1);
+  enc.lfsx = fpIdx(535); enc.lfsux = fpIdx(567);
+  enc.lfdx = fpIdx(599); enc.ldfdux = fpIdx(631);
+  enc.stfsx = fpIdx(663); enc.stfsux = fpIdx(695);
+  enc.stfdx = fpIdx(727); enc.stfdux = fpIdx(759);
+  // stfiwx stores the single-precision value of the FPR named by the rT
+  // field (binutils' FRS).
+  enc.stfiwx = ([frs, ra, rb]) =>
+    (31 << 26) | (frs.fp << 21) | (ra << 16) | (rb << 11) | (983 << 1);
   // sc with LEV=0.
   enc.sc = () => (17 << 26) | 0x02;
   return enc;
@@ -452,6 +550,12 @@ function resolveInstructionOperands(item, symbols) {
     if (isRegister) { out.push(parseRegister(tok)); continue; }
     const isFpRegister = /^f([0-9]|[12][0-9]|3[01])$/.test(tok);
     if (isFpRegister) { out.push({ fp: parseFpRegister(tok) }); continue; }
+    // `cr0`..`cr7` name a condition-register field, but only the
+    // instructions that actually take one accept that spelling.
+    if (CR_FIELD_MNEMONICS.has(item.mnemo) && /^cr[0-7]$/.test(tok)) {
+      out.push(parseCrField(tok));
+      continue;
+    }
     out.push(parseImmediate(tok, symbols));
   }
   return out;
