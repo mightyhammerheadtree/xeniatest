@@ -187,9 +187,11 @@ const D_FORM = [
 ];
 
 test('the D-form opcodes decode as documented', () => {
+  // The floating-point loads and stores name an FPR, the others a GPR.
+  const FP_D_FORM = new Set(['lfs', 'lfsu', 'lfd', 'lfdu',
+                              'stfs', 'stfsu', 'stfd', 'stfdu']);
   for (const [mnemo, opcode] of D_FORM) {
-    const isFp = mnemo.endsWith('fs') || mnemo.endsWith('fd');
-    const line = isFp ? `${mnemo} f1, 8(r5)` : `${mnemo} r3, 8(r5)`;
+    const line = FP_D_FORM.has(mnemo) ? `${mnemo} f1, 8(r5)` : `${mnemo} r3, 8(r5)`;
     const word = asmWord(line);
     assert.equal(word >>> 26, opcode, `${mnemo} is D-form opcode ${opcode}`);
     const ins = decodeInstruction(word, 0x10000);

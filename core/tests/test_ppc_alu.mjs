@@ -80,6 +80,13 @@ async function runGuest(body, data = []) {
 /** The value of the condition-register field n (CR0 is the top nibble). */
 const crField = (cr, n) => (cr >>> (28 - 4 * n)) & 0xf;
 
+/**
+ * The value of the condition-register *bit* n. The ISA numbers the bits of
+ * a field from the most significant one (0 = LT, 1 = GT, 2 = EQ, 3 = SO),
+ * so bit n sits at packed position 31 - n.
+ */
+const crBit = (cr, n) => (cr >>> (31 - n)) & 1;
+
 /** XER[CA] is bit 29 of the 32-bit XER. */
 const CA = 0x20000000;
 
@@ -109,6 +116,10 @@ test('the logical family writes the rA field and reads rS and rB', { timeout: 20
     '  std  r10, 96(r30)',
     '  eqv  r11, r5, r6',
     '  std  r11, 104(r30)',
+    '  orc  r12, r5, r6',
+    '  std  r12, 112(r30)',
+    '  nand r13, r5, r6',
+    '  std  r13, 120(r30)',
   ].join('\n'));
   assert.equal(g.u64(64), 0x000f000fn);
   assert.equal(g.u64(72), 0x0fff0fffn);
@@ -116,6 +127,10 @@ test('the logical family writes the rA field and reads rS and rB', { timeout: 20
   assert.equal(g.u64(88), 0xfffffffff000f000n);
   assert.equal(g.u64(96), 0x0f000f00n);
   assert.equal(g.u64(104), 0xfffffffff00ff00fn);
+  // orc: r5 | ~r6 and nand: ~(r5 & r6). The complement covers the whole
+  // 64-bit register (QEMU's helper_orc complements the full target_ulong).
+  assert.equal(g.u64(112), 0xffffffffff0fff0fn);
+  assert.equal(g.u64(120), 0xfffffffffff0fff0n);
 });
 
 test('the logical immediates use the rA field as their destination', { timeout: 20000 }, async () => {
@@ -360,6 +375,29 @@ test('the indexed stores write through RA+RB', { timeout: 20000 }, async () => {
   assert.equal(g.u64(80), 0x1122334455667788n);
 });
 
+test('sync and lwsync are barriers the recompiler does not have to model', { timeout: 20000 }, async () => {
+  // The recompiler runs one guest thread against coherent memory, so the
+  // barriers have nothing to order (QEMU's trans_SYNC is a no-op too).
+  const g = await runGuest([
+    '  li   r5, 7',
+    '  sync',
+    '  li   r6, 9',
+    '  lwsync',
+    '  li   r7, 11',
+    '  std  r5, 64(r30)',
+    '  std  r6, 72(r30)',
+    '  std  r7, 80(r30)',
+  ].join('\n'));
+  assert.equal(g.u64(64), 7n);
+  assert.equal(g.u64(72), 9n);
+  assert.equal(g.u64(80), 11n);
+  // sync is the L=0 form and lwsync the L=1 form of the same opcode.
+  assert.equal(dec('sync').name, 'sync');
+  assert.equal(dec('lwsync').name, 'lwsync');
+  assert.equal(dec('lwsync').word >>> 21 & 3, 1);
+  assert.equal(dec('sync').word >>> 21 & 3, 0);
+});
+
 // ---------------------------------------------------------------------
 // The condition register
 // ---------------------------------------------------------------------
@@ -413,6 +451,47 @@ test('mtcrf numbers its mask from the most significant bit', { timeout: 20000 },
   assert.equal(g.u64(72) & 0xffffffffn, 0x8000000fn);
   // The third saw CR0, CR4 and CR7.
   assert.equal(g.u64(80) & 0xffffffffn, 0x8000c00fn);
+});
+
+test('the CR logical instructions combine single CR bits', { timeout: 20000 }, async () => {
+  const g = await runGuest([
+    '  li   r5, 1',
+    '  cmpwi r5, 0, 0',        // 1 > 0 -> CR0 = GT (CR bit 1 is set)
+    '  mfcr r6',
+    '  std  r6, 64(r30)',
+    // CR1: LT <- GT|LT, GT <- GT&EQ, EQ <- GT^EQ, SO <- GT&~EQ
+    '  cror   4, 1, 0',
+    '  crand  5, 1, 2',
+    '  crxor  6, 1, 2',
+    '  crandc 7, 1, 2',
+    // CR2: LT <- GT|~EQ, GT <- ~(GT&EQ), EQ <- ~(GT|EQ), SO <- ~(GT^EQ)
+    '  crorc  8, 1, 2',
+    '  crnand 9, 1, 2',
+    '  crnor  10, 1, 2',
+    '  creqv  11, 1, 2',
+    '  mfcr r7',
+    '  std  r7, 72(r30)',
+  ].join('\n'));
+  // The compare left CR0 = GT, so CR0.LT, CR0.EQ and CR0.SO are clear.
+  assert.equal(crField(g.cr, 0), 0b0100);
+  // CR1 = LT | EQ | SO -> the internal field holds 0b1011.
+  assert.equal(crField(g.cr, 1), 0b1011);
+  // CR2 = LT | GT -> the internal field holds 0b1100.
+  assert.equal(crField(g.cr, 2), 0b1100);
+  assert.equal(g.u64(64) & 0xffffffffn, 0x40000000n);
+  assert.equal(g.u64(72) & 0xffffffffn, 0x4bc00000n);
+  // The bit numbering the instructions use: 0 = LT, 1 = GT, 2 = EQ, 3 = SO.
+  assert.equal(crBit(g.cr, 0), 0);
+  assert.equal(crBit(g.cr, 1), 1);
+  assert.equal(crBit(g.cr, 2), 0);
+  assert.equal(crBit(g.cr, 4), 1);
+  assert.equal(crBit(g.cr, 5), 0);
+  assert.equal(crBit(g.cr, 6), 1);
+  assert.equal(crBit(g.cr, 7), 1);
+  assert.equal(crBit(g.cr, 8), 1);
+  assert.equal(crBit(g.cr, 9), 1);
+  assert.equal(crBit(g.cr, 10), 0);
+  assert.equal(crBit(g.cr, 11), 0);
 });
 
 test('mcrxr moves the XER summary bits into a CR field and clears them', { timeout: 20000 }, async () => {

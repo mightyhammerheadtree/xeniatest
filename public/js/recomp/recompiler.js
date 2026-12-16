@@ -1039,7 +1039,8 @@ Object.assign(FragmentCompiler.prototype, {
     }
 
     // ===== logical =====
-    if (name === 'or' || name === 'and' || name === 'xor' || name === 'nor' || name === 'andc' || name === 'eqv') {
+    if (name === 'or' || name === 'and' || name === 'xor' || name === 'nor' || name === 'andc' ||
+        name === 'eqv' || name === 'orc' || name === 'nand') {
       return this.emitLogic(insn, name);
     }
     // The D-form logical instructions write into the rA field (bits
@@ -1125,7 +1126,15 @@ Object.assign(FragmentCompiler.prototype, {
     if (name === 'mfcr') return this.emitMfcr(insn);
     if (name === 'mtcrf') return this.emitMtcrf(insn);
     if (name === 'mcrf') return this.emitMcrf(insn);
+    if (name === 'crand' || name === 'cror' || name === 'crxor' || name === 'crandc' ||
+        name === 'crorc' || name === 'crnand' || name === 'crnor' || name === 'creqv') {
+      return this.emitCrLogical(insn, name);
+    }
     if (name === 'mcrxr') return this.emitMcrxr(insn);
+    // sync and lwsync are memory barriers. The recompiler runs a single
+    // guest thread against a coherent memory, so a barrier has nothing to
+    // order (QEMU's trans_SYNC is a no-op in user mode as well).
+    if (name === 'sync' || name === 'lwsync') return [];
     // Cache management instructions are hints: the emulator keeps a
     // single coherent view of guest memory and has no cache to
     // invalidate and no prefetcher to steer, so none of them changes an
@@ -1254,6 +1263,26 @@ Object.assign(FragmentCompiler.prototype, {
     if (name === 'fres') return this.emitFpRecip(insn);
     if (name === 'frsqrte') return this.emitFpRsqrte(insn);
     if (name === 'fcmpu' || name === 'fcmpo') return this.emitFpCmp(insn);
+    // The floating-point conversions and the round-to-integer instructions.
+    // All of them read and write floating-point registers: the IBM AIX
+    // Assembler Language Reference spells them "fctiw FRT,FRB" and
+    // "fcfid FRT,FRB", with the source in the frB field and the result in
+    // the frD field.
+    //   fctiw/fctiwz/fctiwu/fctiwuz   floating point -> 32-bit integer
+    //   fctid/fctidz/fctidu/fctiduz   floating point -> 64-bit integer
+    //   fcfid/fcfids/fcfidu/fcfidus   integer -> floating point
+    //   frin/friz/frip/frim            round to an integral value
+    if (name === 'fcfid' || name === 'fcfids' || name === 'fcfidu' || name === 'fcfidus') {
+      return this.emitFpFromInt(insn, name);
+    }
+    if (name === 'fctiw' || name === 'fctiwz' || name === 'fctiwu' || name === 'fctiwuz' ||
+        name === 'fctid' || name === 'fctidz' || name === 'fctidu' || name === 'fctiduz') {
+      return this.emitFpToInt(insn, name);
+    }
+    // The round-to-integer instructions keep the value in an FPR.
+    if (name === 'frin' || name === 'friz' || name === 'frim' || name === 'frip') {
+      return this.emitFpRoundInt(insn, name);
+    }
 
     return this.unimplInsn(insn);
   },
@@ -1470,6 +1499,58 @@ Object.assign(FragmentCompiler.prototype, {
   },
 
   /**
+   * The condition-register logical instructions (crand, cror, crxor and the
+   * complemented forms): they work on single CR *bits*.
+   *
+   * A CR bit number n names the field n >> 2 and the bit inside that field
+   * with the ISA's numbering (0 = LT, 1 = GT, 2 = EQ, 3 = SO). The packed
+   * CR keeps CR0 in the top nibble, so bit n lives at packed position
+   * 31 - n — the same mapping the branch instructions use.
+   *
+   *   crand  BT,BA,BB -> CR[BT] = CR[BA] AND CR[BB]
+   *   cror   BT,BA,BB -> CR[BT] = CR[BA] OR  CR[BB]
+   *   crxor  BT,BA,BB -> CR[BT] = CR[BA] XOR CR[BB]
+   *   crandc BT,BA,BB -> CR[BT] = CR[BA] AND NOT CR[BB]
+   *   crorc  BT,BA,BB -> CR[BT] = CR[BA] OR  NOT CR[BB]
+   *   crnand BT,BA,BB -> CR[BT] = NOT(CR[BA] AND CR[BB])
+   *   crnor  BT,BA,BB -> CR[BT] = NOT(CR[BA] OR  CR[BB])
+   *   creqv  BT,BA,BB -> CR[BT] = NOT(CR[BA] XOR CR[BB])
+   *
+   * Only the destination bit changes; the other three bits of its field
+   * keep their value (QEMU's cr_logic_common keeps them too).
+   */
+  emitCrLogical(insn, name) {
+    const bit = (n) => [
+      ...O.global_get(G.CR), ...O.i32_const(31 - n), O.i32_shr_u,
+      ...O.i32_const(1), O.i32_and,
+    ];
+    const a = bit(insn.BA), b = bit(insn.BB);
+    const notB = [...b, ...O.i32_const(-1), O.i32_xor];
+    let value;
+    switch (name) {
+      case 'crand': value = [...a, ...b, O.i32_and]; break;
+      case 'cror': value = [...a, ...b, O.i32_or]; break;
+      case 'crxor': value = [...a, ...b, O.i32_xor]; break;
+      case 'crandc': value = [...a, ...notB, O.i32_and]; break;
+      case 'crorc': value = [...a, ...notB, O.i32_or]; break;
+      case 'crnand': value = [...a, ...b, O.i32_and, ...O.i32_const(-1), O.i32_xor]; break;
+      case 'crnor': value = [...a, ...b, O.i32_or, ...O.i32_const(-1), O.i32_xor]; break;
+      case 'creqv': value = [...a, ...b, O.i32_xor, ...O.i32_const(-1), O.i32_xor]; break;
+      default: value = [];
+    }
+    // Store the result into the destination bit, keeping the rest of the
+    // field as it is.
+    // The complemented forms compute the full 32-bit complement, so the
+    // result is masked back down to the single bit it is.
+    const pos = 31 - insn.BT;
+    return [
+      ...value, ...O.i32_const(1), O.i32_and, ...O.i32_const(pos), O.i32_shl,
+      ...O.global_get(G.CR), ...O.i32_const(~(1 << pos)), O.i32_and,
+      O.i32_or, ...O.global_set(G.CR),
+    ];
+  },
+
+  /**
    * mcrxr: copy the XER summary bits into the CR field BF and clear them.
    *
    * QEMU's gen_mcrxr deposits the top four bits of the XER into the CR
@@ -1583,6 +1664,9 @@ Object.assign(FragmentCompiler.prototype, {
       case 'nor': out.push(...O.global_get(RB), O.i64_or, ...O.i64_const(-1n), O.i64_xor); break;
       case 'andc': out.push(...O.global_get(RB), ...O.i64_const(-1n), O.i64_xor, O.i64_and); break;
       case 'eqv': out.push(...O.global_get(RB), O.i64_xor, ...O.i64_const(-1n), O.i64_xor); break;
+      // orc: RA = (RS) OR (NOT RB); nand: RA = NOT((RS) AND (RB)).
+      case 'orc': out.push(...O.global_get(RB), ...O.i64_const(-1n), O.i64_xor, O.i64_or); break;
+      case 'nand': out.push(...O.global_get(RB), O.i64_and, ...O.i64_const(-1n), O.i64_xor); break;
     }
     out.push(...O.global_set(RA));
     if (insn.Rc) { out.push(...O.global_get(RA), ...O.local_set(L_T64B), ...this.lifter.cr0FromI64Local()); }
@@ -1840,6 +1924,135 @@ Object.assign(FragmentCompiler.prototype, {
    * widened back to double precision ("the result is in single-precision
    * format, stored in double-precision format in the FPR").
    */
+  /**
+   * fcfid / fcfids / fcfidu / fcfidus: convert a 64-bit integer to a
+   * floating-point value.
+   *
+   * The integer lives in a floating-point register, not in a GPR: the IBM
+   * AIX Assembler Language Reference describes fcfid as "the 64-bit signed
+   * fixed-point operand in floating-point register (FPR) FRB is converted
+   * to an infinitely precise floating-point integer", and the destination
+   * is the FPR named by the frD field. So the source is read as the raw
+   * bits of FRB and the result is written to FRT.
+   *
+   * The single-precision forms (fcfids, fcfidus) round the result to
+   * single precision; it is then widened back into the double-precision
+   * FPR the recompiler keeps.
+   */
+  emitFpFromInt(insn, name) {
+    const unsigned = name.includes('u');
+    const single = name === 'fcfids' || name === 'fcfidus';
+    const out = [
+      ...O.global_get(32 + insn.FRB), O.i64_reinterpret_f64,
+      single
+        ? (unsigned ? O.f32_convert_i64_u : O.f32_convert_i64_s)
+        : (unsigned ? O.f64_convert_i64_u : O.f64_convert_i64_s),
+    ];
+    if (single) out.push(O.f64_promote_f32);
+    out.push(...O.global_set(32 + insn.FRT));
+    return out;
+  },
+
+  /**
+   * fctiw / fctiwz / fctiwu / fctiwuz / fctid / fctidz / fctidu /
+   * fctiduz: convert the floating-point value in FRB to an integer and
+   * leave the integer in FRT.
+   *
+   * Both registers are floating-point ones — the IBM AIX Assembler
+   * Language Reference spells the instruction "fctiw FRT,FRB" — and the
+   * integer result is kept in the FPR: the 32-bit forms put it in the low
+   * 32 bits (sign-extended for the signed forms, zero-extended for the
+   * unsigned ones) and the 64-bit forms put it in the whole doubleword.
+   * The FPR therefore holds the raw bit pattern of the integer, which is
+   * what the "fctiw; stfd; lwz" sequence that lifts a converted integer
+   * out of an FPR depends on.
+   *
+   * The plain forms round with the FPSCR rounding mode (round to nearest
+   * with ties to even, the mode the recompiler always runs in) and the
+   * "z" forms round toward zero.
+   *
+   * A NaN produces the "integer indefinite" value the ISA names
+   * (0x80000000 for the signed 32-bit forms, 0x8000000000000000 for the
+   * signed 64-bit ones and 0 for the unsigned ones), and a value that is
+   * out of range saturates to the largest or the smallest value of the
+   * target format.
+   */
+  emitFpToInt(insn, name) {
+    const wide = name.startsWith('fctid');
+    const unsigned = name.includes('u');
+    // The value that is converted: rounded for the plain forms, cut off
+    // toward zero for the "z" forms.
+    const value = [
+      ...O.global_get(32 + insn.FRB),
+      name.endsWith('z') ? O.f64_trunc : O.f64_nearest,
+    ];
+    // A NaN has to become the "integer indefinite" value. For the signed
+    // forms that value is the smallest one of the format, and clamping
+    // the operand to it produces it: the comparison is false for a NaN,
+    // so a NaN clamps to that value, and a value below the range
+    // saturates to the same place. The unsigned forms want 0, which is
+    // what the saturating conversion already produces for a NaN.
+    const operand = unsigned
+      ? value
+      : (() => {
+          const low = wide ? -9223372036854775808.0 : -2147483648.0;
+          return [
+            ...value,                    // the value ...
+            O.f64_const(low),            // ... or the smallest one
+            ...value, O.f64_const(low), O.f64_ge,
+            O.select,
+          ];
+        })();
+    const convert = wide
+      ? (unsigned ? O.i64_trunc_sat_f64_u : O.i64_trunc_sat_f64_s)
+      : (unsigned ? O.i32_trunc_sat_f64_u : O.i32_trunc_sat_f64_s);
+    const out = [...operand, convert];
+    // The 32-bit forms keep their result in the low 32 bits of the FPR.
+    if (!wide) out.push(unsigned ? O.i64_extend_i32_u : O.i64_extend_i32_s);
+    out.push(O.f64_reinterpret_i64, ...O.global_set(32 + insn.FRT));
+    return out;
+  },
+
+  /**
+   * frin / friz / frim / frip: round a floating-point value to an
+   * integral value, keeping it in an FPR.
+   *
+   *   friz - round toward zero          (f64.trunc)
+   *   frim - round toward minus infinity (f64.floor)
+   *   frip - round toward plus infinity  (f64.ceil)
+   *   frin - round to nearest, ties away from zero
+   *
+   * WebAssembly's f64.nearest breaks halfway cases to even, which is not
+   * what frin does, so frin is built out of f64.trunc: the magnitude of
+   * the fractional part decides whether the result moves away from zero.
+   */
+  emitFpRoundInt(insn, name) {
+    const src = 32 + insn.FRB;
+    if (name !== 'frin') {
+      const op = { friz: O.f64_trunc, frip: O.f64_ceil, frim: O.f64_floor }[name];
+      return [
+        ...O.global_get(src), op, ...O.global_set(32 + insn.FRT),
+      ];
+    }
+    // frin: round to nearest with ties away from zero. The magnitude of
+    // the fractional part (exactly computed: the truncation of a double
+    // and the double itself differ by an exactly representable amount)
+    // decides whether the result moves away from zero by one.
+    return [
+      O.f64_const(1.0),                       // the step ...
+      O.f64_const(0.0),                       // ... or no step at all
+      ...O.global_get(src),                   // the value ...
+      ...O.global_get(src), O.f64_trunc,      // ... minus its integer part
+      O.f64_sub,                              // the fractional part
+      O.f64_abs,                              // ... and its magnitude
+      O.f64_const(0.5), O.f64_ge,             // at least a half?
+      O.select,                               // the step
+      ...O.global_get(src), O.f64_trunc, O.f64_abs, O.f64_add,
+      ...O.global_get(src), O.f64_copysign,   // with the sign of the source
+      ...O.global_set(32 + insn.FRT),
+    ];
+  },
+
   emitFpBin(insn, op, op32, srcA, srcB) {
     const a = [...O.global_get(32 + srcA)];
     const b = [...O.global_get(32 + srcB)];

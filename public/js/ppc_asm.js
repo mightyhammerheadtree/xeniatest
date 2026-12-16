@@ -21,6 +21,8 @@
  *   fadd f1, f2, f3 / fmul f1, f2, f3   A-form float arithmetic
  *   fmadd f1, f2, f3, f4 / fsel f1, f2, f3, f4
  *   fcmpu crf, f1, f2 / frsp f1, f2     float compare / round to single
+ *   fctiw f1, f2 / fcfid f1, f2         float<->integer conversions
+ *   frin f1, f2 / friz f1, f2           round to an integral value
  *   rldicl r1, r2, 16, 8 / rldicr r1, r2, 0, 31   64-bit rotate and mask
  *   # comment     (also // and ;)
  *
@@ -40,6 +42,23 @@ function parseFpRegister(token) {
   const m = /^f([0-9]|[12][0-9]|3[01])$/.exec(token);
   if (m) return Number(m[1]);
   throw new Error(`bad FP register: '${token}' (expected f0..f31)`);
+}
+
+/**
+ * The register number of an already parsed floating-point operand.
+ *
+ * The FP instructions name their operands `f0`..`f31`, and a parsed FP
+ * operand carries that number in `fp`; a general-purpose register is a
+ * plain number instead. Mixing the two up is worth reporting: `fcfid`
+ * takes its source from an FPR (the IBM AIX Assembler Language Reference
+ * spells it "fcfid FRT,FRB"), so `fcfid f1, r2` is a mistake, not a
+ * synonym.
+ */
+function fpReg(operand) {
+  if (operand === null || typeof operand !== 'object' || typeof operand.fp !== 'number') {
+    throw new Error('expected a floating-point register (f0..f31)');
+  }
+  return operand.fp;
 }
 
 /**
@@ -127,6 +146,7 @@ function buildEncoders() {
     (31 << 26) | (rs << 21) | (ra << 16) | (rb << 11) | (xo << 1);
   enc.xor = xlogic(316); enc.and = xlogic(28); enc.or = xlogic(444); enc.nor = xlogic(124);
   enc.andc = xlogic(60); enc.eqv = xlogic(284);
+  enc.orc = xlogic(412); enc.nand = xlogic(476);
   // not rA,rS = nor rA,rS,rS
   enc.not = ([ra, rs]) => xlogic(124)([ra, rs, rs]);
   // The shift family writes into the rA field and reads its source from
@@ -163,11 +183,22 @@ function buildEncoders() {
   enc.mtcrf = ([fxm, rs]) => (31 << 26) | (rs << 21) | ((fxm & 0xff) << 12) | (144 << 1);
   enc.mcrf = ([crfd, crfs]) => (19 << 26) | ((crfd & 7) << 23) | ((crfs & 7) << 18);
   enc.mcrxr = ([bf]) => (31 << 26) | ((bf & 7) << 23) | (512 << 1);
+  // The condition-register logical instructions (opcode 19) work on
+  // single CR bits: BT in bits 21-25, BA in 16-20 and BB in 11-15.
+  const crLogic = (xo) => ([bt, ba, bb]) =>
+    (19 << 26) | ((bt & 31) << 21) | ((ba & 31) << 16) | ((bb & 31) << 11) | (xo << 1);
+  enc.crnor = crLogic(33); enc.crandc = crLogic(129);
+  enc.crxor = crLogic(193); enc.crnand = crLogic(225);
+  enc.crand = crLogic(257); enc.creqv = crLogic(289);
+  enc.crorc = crLogic(417); enc.cror = crLogic(449);
   // dcbz has no rT field; eciwx stores a GPR to the external control
   // interface.
   enc.dcbz = ([ra, rb]) => (31 << 26) | (ra << 16) | (rb << 11) | (1014 << 1);
   enc.eciwx = ([rt, ra, rb]) => (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (310 << 1);
   enc.nop = () => (24 << 26); // ori r0, r0, 0
+  // sync (L=0) and lwsync (L=1): the L field lives in bits 21-22.
+  enc.sync = () => (31 << 26) | (598 << 1);
+  enc.lwsync = () => (31 << 26) | (598 << 1) | (1 << 21);
   enc.mulli = ([rt, ra, imm]) => (7 << 26) | (rt << 21) | (ra << 16) | (imm & 0xffff);
   // Loads / stores. The D-form opcodes follow the IBM AIX Assembler
   // Language Reference (Appendix F): lwz 32, lwzu 33, lbz 34, lbzu 35,
@@ -191,7 +222,7 @@ function buildEncoders() {
   enc.std = ([rs, ra, d]) => (62 << 26) | (rs << 21) | (ra << 16) | (((d >> 2) & 0x3fff) << 2);
   enc.stdu = ([rs, ra, d]) => (62 << 26) | (rs << 21) | (ra << 16) | (((d >> 2) & 0x3fff) << 2) | 1;
   // FP loads/stores, D-form (fpr = {fp:n} sentinel — see resolveInstructionOperands).
-  const dFormFp = (op) => ([frt, ra, d]) => (op << 26) | (frt.fp << 21) | (ra << 16) | (d & 0xffff);
+  const dFormFp = (op) => ([frt, ra, d]) => (op << 26) | (fpReg(frt) << 21) | (ra << 16) | (d & 0xffff);
   enc.lfd = dFormFp(50); enc.lfdu = dFormFp(51);
   enc.lfs = dFormFp(48); enc.lfsu = dFormFp(49);
   enc.stfd = dFormFp(54); enc.stfdu = dFormFp(55);
@@ -202,11 +233,12 @@ function buildEncoders() {
   //   fmul fd,fa,fc      FRT <- FRA * FRC   (FRB reserved)
   //   fmadd fd,fa,fc,fb  FRT <- (FRA * FRC) +/- FRB
   const fpAB = (op, xo) => ([frt, fra, frb]) =>
-    (op << 26) | (frt.fp << 21) | (fra.fp << 16) | (frb.fp << 11) | (xo << 1);
+    (op << 26) | (fpReg(frt) << 21) | (fpReg(fra) << 16) | (fpReg(frb) << 11) | (xo << 1);
   const fpAC = (op, xo) => ([frt, fra, frc]) =>
-    (op << 26) | (frt.fp << 21) | (fra.fp << 16) | (frc.fp << 6) | (xo << 1);
+    (op << 26) | (fpReg(frt) << 21) | (fpReg(fra) << 16) | (fpReg(frc) << 6) | (xo << 1);
   const fpACB = (op, xo) => ([frt, fra, frc, frb]) =>
-    (op << 26) | (frt.fp << 21) | (fra.fp << 16) | (frb.fp << 11) | (frc.fp << 6) | (xo << 1);
+    (op << 26) | (fpReg(frt) << 21) | (fpReg(fra) << 16) | (fpReg(frb) << 11) |
+    (fpReg(frc) << 6) | (xo << 1);
   enc.fadd = fpAB(63, 21); enc.fadds = fpAB(59, 21);
   enc.fsub = fpAB(63, 20); enc.fsubs = fpAB(59, 20);
   enc.fdiv = fpAB(63, 18); enc.fdivs = fpAB(59, 18);
@@ -218,18 +250,40 @@ function buildEncoders() {
   enc.fsel = fpACB(63, 23);
   // FP X-form: FRT 21-25, FRB 11-15 (source), XO 10-1.
   const fpX = (xo) => ([frt, frb]) =>
-    (63 << 26) | (frt.fp << 21) | (frb.fp << 11) | (xo << 1);
+    (63 << 26) | (fpReg(frt) << 21) | (fpReg(frb) << 11) | (xo << 1);
   enc.fmr = fpX(72); enc.fneg = fpX(40); enc.fabs = fpX(264); enc.fnabs = fpX(136);
   enc.frsp = fpX(12); enc.fsqrt = fpX(22);
+  // FP conversions and rounding (X-form). Both operands are floating-point
+  // registers: the IBM AIX Assembler Language Reference spells them
+  // "fctiw FRT,FRB" and "fcfid FRT,FRB", and the source register is the
+  // frB field (bits 11-15) with the frA field (bits 16-20) reserved.
+  //   fctiw/fctiwz   convert to a 32-bit signed integer
+  //   fctiwu/fctiwuz the unsigned 32-bit forms
+  //   fctid/fctidz   convert to a 64-bit signed integer
+  //   fctidu/fctiduz the unsigned 64-bit forms
+  //   fcfid/fcfidu   convert a 64-bit integer to a double
+  //   fcfids/fcfidus the single-precision forms of those
+  //   frin/friz/frip/frim  round to an integral value
+  enc.fctiw = fpX(14); enc.fctiwz = fpX(15);
+  enc.fctiwu = fpX(142); enc.fctiwuz = fpX(143);
+  enc.fctid = fpX(814); enc.fctidz = fpX(815);
+  enc.fctidu = fpX(942); enc.fctiduz = fpX(943);
+  enc.fcfid = fpX(846); enc.fcfidu = fpX(974);
+  enc.frin = fpX(392); enc.friz = fpX(424);
+  enc.frip = fpX(456); enc.frim = fpX(488);
+  // The single-precision opcode (59) carries fcfids and fcfidus.
+  const fpX59 = (xo) => ([frt, frb]) =>
+    (59 << 26) | (fpReg(frt) << 21) | (fpReg(frb) << 11) | (xo << 1);
+  enc.fcfids = fpX59(846); enc.fcfidus = fpX59(974);
   // Reciprocal estimates (A-form, FRB only):
   //   fres frt,frb   (opcode 59, XO 24) single-precision 1/frb
   //   frsqrte frt,frb (opcode 63, XO 26) double-precision 1/sqrt(frb)
   const fpRecip = (op, xo) => ([frt, frb]) =>
-    (op << 26) | (frt.fp << 21) | (frb.fp << 11) | (xo << 1);
+    (op << 26) | (fpReg(frt) << 21) | (fpReg(frb) << 11) | (xo << 1);
   enc.fres = fpRecip(59, 24); enc.frsqrte = fpRecip(63, 26);
   // FP compare: CRFD 23-25, FRA 16-20, FRB 11-15.
   const fpCmp = (xo) => ([crfd, fra, frb]) =>
-    (63 << 26) | ((crfd & 7) << 23) | (fra.fp << 16) | (frb.fp << 11) | (xo << 1);
+    (63 << 26) | ((crfd & 7) << 23) | (fpReg(fra) << 16) | (fpReg(frb) << 11) | (xo << 1);
   enc.fcmpu = fpCmp(0); enc.fcmpo = fpCmp(32);
   // Compares. cr field defaults to 0.
   // X-form compares (opcode 31): CRFD 23-25, L 21, RA 16-20, RB 11-15, XO 1-10.
@@ -318,7 +372,7 @@ function buildEncoders() {
   enc['stdcx.'] = ([rs, ra, rb]) => (31 << 26) | (rs << 21) | (ra << 16) | (rb << 11) | (214 << 1) | 1;
   // Indexed floating-point loads and stores: the FPR is in the rT field.
   const fpIdx = (xo) => ([frt, ra, rb]) =>
-    (31 << 26) | (frt.fp << 21) | (ra << 16) | (rb << 11) | (xo << 1);
+    (31 << 26) | (fpReg(frt) << 21) | (ra << 16) | (rb << 11) | (xo << 1);
   enc.lfsx = fpIdx(535); enc.lfsux = fpIdx(567);
   enc.lfdx = fpIdx(599); enc.ldfdux = fpIdx(631);
   enc.stfsx = fpIdx(663); enc.stfsux = fpIdx(695);
@@ -326,7 +380,7 @@ function buildEncoders() {
   // stfiwx stores the single-precision value of the FPR named by the rT
   // field (binutils' FRS).
   enc.stfiwx = ([frs, ra, rb]) =>
-    (31 << 26) | (frs.fp << 21) | (ra << 16) | (rb << 11) | (983 << 1);
+    (31 << 26) | (fpReg(frs) << 21) | (ra << 16) | (rb << 11) | (983 << 1);
   // sc with LEV=0.
   enc.sc = () => (17 << 26) | 0x02;
   return enc;
@@ -472,7 +526,13 @@ export function assemble(source) {
       word = (16 << 26) | (bo << 21) | (bi << 16) | bd | lk;
     } else if (item.mnemo in encoders) {
       const resolved = ops;
-      word = encoders[item.mnemo](resolved) >>> 0;
+      try {
+        word = encoders[item.mnemo](resolved) >>> 0;
+      } catch (e) {
+        // The encoders report operand mistakes ("expected a floating-point
+        // register"); the line number comes from here.
+        throw new Error(`line ${item.lineno + 1}: ${e.message}`);
+      }
     } else {
       throw new Error(`line ${item.lineno + 1}: unsupported instruction '${item.mnemo}'`);
     }

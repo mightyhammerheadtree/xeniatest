@@ -100,6 +100,8 @@ const X31 = [
   [0x7c00026e, 0xfc0007fe, 'lhzux'],
   [0x7c000278, 0xfc0007fe, 'xor'],
   [0x7c0002a6, 0xfc0007fe, 'mfspr'],
+  [0x7c000338, 0xfc0007fe, 'orc'],
+  [0x7c0003b8, 0xfc0007fe, 'nand'],
   [0x7c0002aa, 0xfc0007fe, 'lwax'],
   [0x7c0002ae, 0xfc0007fe, 'lhax'],
   [0x7c0002ea, 0xfc0007fe, 'lwaux'],
@@ -113,6 +115,11 @@ const X31 = [
   [0x7c0003d2, 0xfc0007fe, 'divd'],
   [0x7c0003d6, 0xfc0007fe, 'divw'],
   [0x7c000400, 0xfc0007fe, 'mcrxr'],
+  // sync and lwsync share the extended opcode 598; the L field in bits
+  // 21-22 tells them apart (LLVM's XForm_24_sync puts L in bits 21-22:
+  // sync is L=0 and lwsync is L=1).
+  [0x7c0004ac, 0xfc6007fe, 'sync'],
+  [0x7c2004ac, 0xfc6007fe, 'lwsync'],
   [0x7c00042e, 0xfc0007fe, 'lfsx'],
   [0x7c000430, 0xfc0007fe, 'srw'],
   [0x7c00046e, 0xfc0007fe, 'lfsux'],
@@ -180,6 +187,31 @@ const FP_A = [
  */
 const FP_X = [
   [0xfc000000, 0xfc0007fe, 'fcmpu'],
+  // The floating-point rounding and conversion instructions. They all take
+  // their source from the frB field and write their result to the frD
+  // field, both of which are floating-point registers:
+  //
+  //   fctiw/fctiwz/fctiwu/fctiwuz  convert to an integer word
+  //   fctid/fctidz/fctidu/fctiduz  convert to an integer doubleword
+  //   fcfid/fcfidu                 convert from an integer doubleword
+  //   frin/friz/frip/frim          round to an integral value
+  //
+  // The extended opcodes are the ones the IBM AIX Assembler Language
+  // Reference and QEMU's insn32.decode agree on.
+  [0xfc00001c, 0xfc0007fe, 'fctiw'],    // XO 14
+  [0xfc00001e, 0xfc0007fe, 'fctiwz'],   // XO 15
+  [0xfc00011c, 0xfc0007fe, 'fctiwu'],   // XO 142
+  [0xfc00011e, 0xfc0007fe, 'fctiwuz'],  // XO 143
+  [0xfc000310, 0xfc0007fe, 'frin'],     // XO 392
+  [0xfc000350, 0xfc0007fe, 'friz'],     // XO 424
+  [0xfc000390, 0xfc0007fe, 'frip'],     // XO 456
+  [0xfc0003d0, 0xfc0007fe, 'frim'],     // XO 488
+  [0xfc00065c, 0xfc0007fe, 'fctid'],    // XO 814
+  [0xfc00065e, 0xfc0007fe, 'fctidz'],   // XO 815
+  [0xfc00069c, 0xfc0007fe, 'fcfid'],    // XO 846
+  [0xfc00075c, 0xfc0007fe, 'fctidu'],   // XO 942
+  [0xfc00075e, 0xfc0007fe, 'fctiduz'],  // XO 943
+  [0xfc00079c, 0xfc0007fe, 'fcfidu'],   // XO 974
   [0xfc000018, 0xfc0007fe, 'frsp'],
   [0xfc00002c, 0xfc0007fe, 'fsqrt'],
   [0xfc000040, 0xfc0007fe, 'fcmpo'],
@@ -200,6 +232,17 @@ const FP_A_MAP = new Map(FP_A.map(([b, m, n]) => [(b & m) >>> 0, n]));
 const FP_A_MASKS = FP_A.map(([b, m]) => [b >>> 0, m >>> 0]);
 const FP_X_MAP = new Map(FP_X.map(([b, m, n]) => [(b & m) >>> 0, n]));
 const FP_X_MASKS = FP_X.map(([b, m]) => [b >>> 0, m >>> 0]);
+
+/**
+ * The X-form floating-point instructions of the single-precision opcode
+ * (59): fcfids and fcfidus, the integer-to-single conversions.
+ */
+const FP_X59 = [
+  [0xec00069c, 0xfc0007fe, 'fcfids'],
+  [0xec00079c, 0xfc0007fe, 'fcfidus'],
+];
+const FP_X59_MAP = new Map(FP_X59.map(([b, m, n]) => [(b & m) >>> 0, n]));
+const FP_X59_MASKS = FP_X59.map(([b, m]) => [b >>> 0, m >>> 0]);
 
 function matchMasked(word, masks, map) {
   for (const [base, mask] of masks) {
@@ -313,6 +356,22 @@ export function decodeInstruction(word, address) {
         // copied into CR field crfD (LLVM's XLForm_3 puts BF in bits 23-25
         // and BFA in bits 18-20).
         return a('mcrf', { BO, BI, XO, LK, CRFD: (word >>> 23) & 7, CRFS: (word >>> 18) & 7 });
+      }
+      // The condition-register logical instructions (opcode 19): they work
+      // on single CR *bits*, not on fields. The three bit numbers live in
+      // bits 21-25 (BT), 16-20 (BA) and 11-15 (BB) — LLVM's XLForm_1
+      // puts CRD, CRA and CRB there.
+      const CRLOGIC = {
+        33: 'crnor', 129: 'crandc', 193: 'crxor', 225: 'crnand',
+        257: 'crand', 289: 'creqv', 417: 'crorc', 449: 'cror',
+      };
+      if (CRLOGIC[XO]) {
+        return a(CRLOGIC[XO], {
+          XO, LK,
+          BT: (word >>> 21) & 31,
+          BA: (word >>> 16) & 31,
+          BB: (word >>> 11) & 31,
+        });
       }
       if (XO === 16 || XO === 528) {
         // BO=20 (0b10100) is the unconditional form (blr/bctr); any other
@@ -460,7 +519,7 @@ export function decodeInstruction(word, address) {
       // Opcode 63 hosts both A- and X-form FP instructions; their extended
       // opcode ranges do not overlap, so X-form is tried first.
       const name = op === 59
-        ? matchMasked(word, FP_A_MASKS, FP_A_MAP)
+        ? (matchMasked(word, FP_X59_MASKS, FP_X59_MAP) ?? matchMasked(word, FP_A_MASKS, FP_A_MAP))
         : (matchMasked(word, FP_X_MASKS, FP_X_MAP) ?? matchMasked(word, FP_A_MASKS, FP_A_MAP));
       return a(name ?? ('f_' + ((word >>> 1) & 0x3ff).toString(16)), {
         FRT: RT,                // FRT / FD   — bits 21-25

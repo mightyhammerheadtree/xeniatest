@@ -203,8 +203,17 @@ export const Ops = {
   i32_extend8_s: 0xc0, i32_extend16_s: 0xc1, i64_extend8_s: 0xc2, i64_extend16_s: 0xc3, i64_extend32_s: 0xc4,
   f64_add: 0xa0, f64_sub: 0xa1, f64_mul: 0xa2, f64_div: 0xa3,
   f64_abs: 0x99, f64_neg: 0x9a, f64_sqrt: 0x9f,
+  f64_ceil: 0x9b, f64_floor: 0x9c, f64_trunc: 0x9d, f64_nearest: 0x9e,
+  f64_copysign: 0xa6,
   f32_add: 0x92, f32_sub: 0x93, f32_mul: 0x94, f32_div: 0x95,
   f64_promote_f32: 0xbb, f32_demote_f64: 0xb6,
+  f32_convert_i64_s: 0xb4, f32_convert_i64_u: 0xb5,
+  f64_convert_i64_s: 0xb9, f64_convert_i64_u: 0xba,
+  // The saturating conversions live in the 0xfc prefix space: the byte
+  // after the prefix picks the conversion (2 = f64 -> i32 signed, 3 = f64
+  // -> i32 unsigned, 6 = f64 -> i64 signed, 7 = f64 -> i64 unsigned).
+  i32_trunc_sat_f64_s: [0xfc, 0x02], i32_trunc_sat_f64_u: [0xfc, 0x03],
+  i64_trunc_sat_f64_s: [0xfc, 0x06], i64_trunc_sat_f64_u: [0xfc, 0x07],
   f32_reinterpret_i32: 0xbe, f64_reinterpret_i64: 0xbf, i64_reinterpret_f64: 0xbd, i32_reinterpret_f32: 0xbc,
   f64_ne: 0x62, f64_add_: 0xa0,
 };
