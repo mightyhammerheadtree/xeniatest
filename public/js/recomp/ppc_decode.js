@@ -100,6 +100,8 @@ const X31 = [
   [0x7c00026e, 0xfc0007fe, 'lhzux'],
   [0x7c000278, 0xfc0007fe, 'xor'],
   [0x7c0002a6, 0xfc0007fe, 'mfspr'],
+  [0x7c000338, 0xfc0007fe, 'orc'],
+  [0x7c0003b8, 0xfc0007fe, 'nand'],
   [0x7c0002aa, 0xfc0007fe, 'lwax'],
   [0x7c0002ae, 0xfc0007fe, 'lhax'],
   [0x7c0002ea, 0xfc0007fe, 'lwaux'],
@@ -113,6 +115,11 @@ const X31 = [
   [0x7c0003d2, 0xfc0007fe, 'divd'],
   [0x7c0003d6, 0xfc0007fe, 'divw'],
   [0x7c000400, 0xfc0007fe, 'mcrxr'],
+  // sync and lwsync share the extended opcode 598; the L field in bits
+  // 21-22 tells them apart (LLVM's XForm_24_sync puts L in bits 21-22:
+  // sync is L=0 and lwsync is L=1).
+  [0x7c0004ac, 0xfc6007fe, 'sync'],
+  [0x7c2004ac, 0xfc6007fe, 'lwsync'],
   [0x7c00042e, 0xfc0007fe, 'lfsx'],
   [0x7c000430, 0xfc0007fe, 'srw'],
   [0x7c00046e, 0xfc0007fe, 'lfsux'],
@@ -313,6 +320,22 @@ export function decodeInstruction(word, address) {
         // copied into CR field crfD (LLVM's XLForm_3 puts BF in bits 23-25
         // and BFA in bits 18-20).
         return a('mcrf', { BO, BI, XO, LK, CRFD: (word >>> 23) & 7, CRFS: (word >>> 18) & 7 });
+      }
+      // The condition-register logical instructions (opcode 19): they work
+      // on single CR *bits*, not on fields. The three bit numbers live in
+      // bits 21-25 (BT), 16-20 (BA) and 11-15 (BB) — LLVM's XLForm_1
+      // puts CRD, CRA and CRB there.
+      const CRLOGIC = {
+        33: 'crnor', 129: 'crandc', 193: 'crxor', 225: 'crnand',
+        257: 'crand', 289: 'creqv', 417: 'crorc', 449: 'cror',
+      };
+      if (CRLOGIC[XO]) {
+        return a(CRLOGIC[XO], {
+          XO, LK,
+          BT: (word >>> 21) & 31,
+          BA: (word >>> 16) & 31,
+          BB: (word >>> 11) & 31,
+        });
       }
       if (XO === 16 || XO === 528) {
         // BO=20 (0b10100) is the unconditional form (blr/bctr); any other

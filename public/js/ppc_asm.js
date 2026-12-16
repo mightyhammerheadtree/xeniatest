@@ -127,6 +127,7 @@ function buildEncoders() {
     (31 << 26) | (rs << 21) | (ra << 16) | (rb << 11) | (xo << 1);
   enc.xor = xlogic(316); enc.and = xlogic(28); enc.or = xlogic(444); enc.nor = xlogic(124);
   enc.andc = xlogic(60); enc.eqv = xlogic(284);
+  enc.orc = xlogic(412); enc.nand = xlogic(476);
   // not rA,rS = nor rA,rS,rS
   enc.not = ([ra, rs]) => xlogic(124)([ra, rs, rs]);
   // The shift family writes into the rA field and reads its source from
@@ -163,11 +164,22 @@ function buildEncoders() {
   enc.mtcrf = ([fxm, rs]) => (31 << 26) | (rs << 21) | ((fxm & 0xff) << 12) | (144 << 1);
   enc.mcrf = ([crfd, crfs]) => (19 << 26) | ((crfd & 7) << 23) | ((crfs & 7) << 18);
   enc.mcrxr = ([bf]) => (31 << 26) | ((bf & 7) << 23) | (512 << 1);
+  // The condition-register logical instructions (opcode 19) work on
+  // single CR bits: BT in bits 21-25, BA in 16-20 and BB in 11-15.
+  const crLogic = (xo) => ([bt, ba, bb]) =>
+    (19 << 26) | ((bt & 31) << 21) | ((ba & 31) << 16) | ((bb & 31) << 11) | (xo << 1);
+  enc.crnor = crLogic(33); enc.crandc = crLogic(129);
+  enc.crxor = crLogic(193); enc.crnand = crLogic(225);
+  enc.crand = crLogic(257); enc.creqv = crLogic(289);
+  enc.crorc = crLogic(417); enc.cror = crLogic(449);
   // dcbz has no rT field; eciwx stores a GPR to the external control
   // interface.
   enc.dcbz = ([ra, rb]) => (31 << 26) | (ra << 16) | (rb << 11) | (1014 << 1);
   enc.eciwx = ([rt, ra, rb]) => (31 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (310 << 1);
   enc.nop = () => (24 << 26); // ori r0, r0, 0
+  // sync (L=0) and lwsync (L=1): the L field lives in bits 21-22.
+  enc.sync = () => (31 << 26) | (598 << 1);
+  enc.lwsync = () => (31 << 26) | (598 << 1) | (1 << 21);
   enc.mulli = ([rt, ra, imm]) => (7 << 26) | (rt << 21) | (ra << 16) | (imm & 0xffff);
   // Loads / stores. The D-form opcodes follow the IBM AIX Assembler
   // Language Reference (Appendix F): lwz 32, lwzu 33, lbz 34, lbzu 35,

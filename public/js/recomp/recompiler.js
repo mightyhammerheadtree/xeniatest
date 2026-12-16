@@ -1039,7 +1039,8 @@ Object.assign(FragmentCompiler.prototype, {
     }
 
     // ===== logical =====
-    if (name === 'or' || name === 'and' || name === 'xor' || name === 'nor' || name === 'andc' || name === 'eqv') {
+    if (name === 'or' || name === 'and' || name === 'xor' || name === 'nor' || name === 'andc' ||
+        name === 'eqv' || name === 'orc' || name === 'nand') {
       return this.emitLogic(insn, name);
     }
     // The D-form logical instructions write into the rA field (bits
@@ -1125,7 +1126,15 @@ Object.assign(FragmentCompiler.prototype, {
     if (name === 'mfcr') return this.emitMfcr(insn);
     if (name === 'mtcrf') return this.emitMtcrf(insn);
     if (name === 'mcrf') return this.emitMcrf(insn);
+    if (name === 'crand' || name === 'cror' || name === 'crxor' || name === 'crandc' ||
+        name === 'crorc' || name === 'crnand' || name === 'crnor' || name === 'creqv') {
+      return this.emitCrLogical(insn, name);
+    }
     if (name === 'mcrxr') return this.emitMcrxr(insn);
+    // sync and lwsync are memory barriers. The recompiler runs a single
+    // guest thread against a coherent memory, so a barrier has nothing to
+    // order (QEMU's trans_SYNC is a no-op in user mode as well).
+    if (name === 'sync' || name === 'lwsync') return [];
     // Cache management instructions are hints: the emulator keeps a
     // single coherent view of guest memory and has no cache to
     // invalidate and no prefetcher to steer, so none of them changes an
@@ -1470,6 +1479,58 @@ Object.assign(FragmentCompiler.prototype, {
   },
 
   /**
+   * The condition-register logical instructions (crand, cror, crxor and the
+   * complemented forms): they work on single CR *bits*.
+   *
+   * A CR bit number n names the field n >> 2 and the bit inside that field
+   * with the ISA's numbering (0 = LT, 1 = GT, 2 = EQ, 3 = SO). The packed
+   * CR keeps CR0 in the top nibble, so bit n lives at packed position
+   * 31 - n — the same mapping the branch instructions use.
+   *
+   *   crand  BT,BA,BB -> CR[BT] = CR[BA] AND CR[BB]
+   *   cror   BT,BA,BB -> CR[BT] = CR[BA] OR  CR[BB]
+   *   crxor  BT,BA,BB -> CR[BT] = CR[BA] XOR CR[BB]
+   *   crandc BT,BA,BB -> CR[BT] = CR[BA] AND NOT CR[BB]
+   *   crorc  BT,BA,BB -> CR[BT] = CR[BA] OR  NOT CR[BB]
+   *   crnand BT,BA,BB -> CR[BT] = NOT(CR[BA] AND CR[BB])
+   *   crnor  BT,BA,BB -> CR[BT] = NOT(CR[BA] OR  CR[BB])
+   *   creqv  BT,BA,BB -> CR[BT] = NOT(CR[BA] XOR CR[BB])
+   *
+   * Only the destination bit changes; the other three bits of its field
+   * keep their value (QEMU's cr_logic_common keeps them too).
+   */
+  emitCrLogical(insn, name) {
+    const bit = (n) => [
+      ...O.global_get(G.CR), ...O.i32_const(31 - n), O.i32_shr_u,
+      ...O.i32_const(1), O.i32_and,
+    ];
+    const a = bit(insn.BA), b = bit(insn.BB);
+    const notB = [...b, ...O.i32_const(-1), O.i32_xor];
+    let value;
+    switch (name) {
+      case 'crand': value = [...a, ...b, O.i32_and]; break;
+      case 'cror': value = [...a, ...b, O.i32_or]; break;
+      case 'crxor': value = [...a, ...b, O.i32_xor]; break;
+      case 'crandc': value = [...a, ...notB, O.i32_and]; break;
+      case 'crorc': value = [...a, ...notB, O.i32_or]; break;
+      case 'crnand': value = [...a, ...b, O.i32_and, ...O.i32_const(-1), O.i32_xor]; break;
+      case 'crnor': value = [...a, ...b, O.i32_or, ...O.i32_const(-1), O.i32_xor]; break;
+      case 'creqv': value = [...a, ...b, O.i32_xor, ...O.i32_const(-1), O.i32_xor]; break;
+      default: value = [];
+    }
+    // Store the result into the destination bit, keeping the rest of the
+    // field as it is.
+    // The complemented forms compute the full 32-bit complement, so the
+    // result is masked back down to the single bit it is.
+    const pos = 31 - insn.BT;
+    return [
+      ...value, ...O.i32_const(1), O.i32_and, ...O.i32_const(pos), O.i32_shl,
+      ...O.global_get(G.CR), ...O.i32_const(~(1 << pos)), O.i32_and,
+      O.i32_or, ...O.global_set(G.CR),
+    ];
+  },
+
+  /**
    * mcrxr: copy the XER summary bits into the CR field BF and clear them.
    *
    * QEMU's gen_mcrxr deposits the top four bits of the XER into the CR
@@ -1583,6 +1644,9 @@ Object.assign(FragmentCompiler.prototype, {
       case 'nor': out.push(...O.global_get(RB), O.i64_or, ...O.i64_const(-1n), O.i64_xor); break;
       case 'andc': out.push(...O.global_get(RB), ...O.i64_const(-1n), O.i64_xor, O.i64_and); break;
       case 'eqv': out.push(...O.global_get(RB), O.i64_xor, ...O.i64_const(-1n), O.i64_xor); break;
+      // orc: RA = (RS) OR (NOT RB); nand: RA = NOT((RS) AND (RB)).
+      case 'orc': out.push(...O.global_get(RB), ...O.i64_const(-1n), O.i64_xor, O.i64_or); break;
+      case 'nand': out.push(...O.global_get(RB), O.i64_and, ...O.i64_const(-1n), O.i64_xor); break;
     }
     out.push(...O.global_set(RA));
     if (insn.Rc) { out.push(...O.global_get(RA), ...O.local_set(L_T64B), ...this.lifter.cr0FromI64Local()); }
